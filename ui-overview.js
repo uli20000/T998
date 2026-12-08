@@ -151,8 +151,9 @@
     const id=++req;E('uoDate').textContent=label(date);page.querySelectorAll('[data-p]').forEach(b=>b.classList.toggle('on',b.dataset.p===period));E('uoDatePick').value=date;E('uoDatePick').max=opsToday();E('uoTitle').textContent='T'+((window.CENTER_CONFIG&&window.CENTER_CONFIG.center)||(window.CenterBusinessConfig||{}).center||'')+' '+((window.CenterBusinessConfig||{}).centerName||'外送中心')+'｜營運成績';E('uoStatus').textContent='讀取中…';E('uoFoot').textContent='';
     loadPending();
     try{
-      if(window.KpiSettings&&typeof db!=='undefined'){try{await window.KpiSettings.load(db);}catch(e){}}
-      const o=await window.OpsReport.overview(date,period);if(id!==req)return;
+      // KPI 設定和總覽資料同時讀，兩者都到才畫
+      const kpiWork=window.KpiSettings&&typeof db!=='undefined'?Promise.resolve().then(()=>window.KpiSettings.load(db)).catch(()=>{}):null;
+      const [o]=await Promise.all([window.OpsReport.overview(date,period),kpiWork]);if(id!==req)return;
       renderKpis(o);renderWait(o);renderLine(o);
       const now=new Intl.DateTimeFormat('zh-TW',{timeZone:'Asia/Taipei',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date());
       E('uoFoot').textContent='成績 BY ORDER '+(o.types.ByOrder?'已匯入':'未匯入')+'｜BY DATE '+(o.types.ByDate?'已匯入':'未匯入')+'｜劃線登記 '+o.lineRegistered+'／'+o.lineExpected+' 店｜產生時間 '+now;

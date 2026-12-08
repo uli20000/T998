@@ -27,14 +27,18 @@
       await loadDirectory();const r=S.range(date,'month');
       const revisionSnapshot=await window.ScoreReadSource.load(db,window.OpsForecast.sampleStart(r.start),r.end);
       const revisionReport=revisionSnapshot?window.ScoreReadSource.within(revisionSnapshot,r.start,r.end):null;
-      const [batchRows,reportResult,reference,powerbiData]=await Promise.all([
-        revisionReport?Promise.resolve(revisionReport.batches):paged('t998_score_import_batches','*',q=>q.gte('report_date',r.start).lte('report_date',r.end),'report_date'),
+      // 批次讀完就接著讀成績明細，不必等預估、參考資料一起讀完
+      const batchWork=revisionReport?Promise.resolve(revisionReport.batches):paged('t998_score_import_batches','*',q=>q.gte('report_date',r.start).lte('report_date',r.end),'report_date');
+      const rowsWork=batchWork.then(batchRows=>{const ids=M.latestBatches(batchRows).map(b=>b.id);return revisionReport?revisionReport.rows:ids.length?paged('t998_score_import_rows','batch_id,row_number,store_code,restaurant_name,order_number,payload',q=>q.in('batch_id',ids),'batch_id'):[];});
+      const [batchRows,reportResult,reference,powerbiData,rows]=await Promise.all([
+        batchWork,
         db.from('t998_operations_daily_reports').select('*').gte('record_date',r.start).lte('record_date',r.end).order('record_date'),
         db.rpc('t998_get_operations_reference',{p_month:r.start}),
-        window.OpsForecast.load(db,r.start,r.end,revisionSnapshot?{scoreBatches:revisionSnapshot.batches}:{})
+        window.OpsForecast.load(db,r.start,r.end,revisionSnapshot?{scoreBatches:revisionSnapshot.batches}:{}),
+        rowsWork
       ]);
       if(reportResult.error)throw reportResult.error;if(reference.error)throw reference.error;
-      const batches=M.latestBatches(batchRows),ids=batches.map(b=>b.id),rows=revisionReport?revisionReport.rows:ids.length?await paged('t998_score_import_rows','batch_id,row_number,store_code,restaurant_name,order_number,payload',q=>q.in('batch_id',ids),'batch_id'):[];
+      const batches=M.latestBatches(batchRows);
       return {rows,batches,powerbiData,reports:reportResult.data||[],history:reference.data?.history||[],mapping:reference.data?.mapping||[]};
     })();state.monthLoads.set(month,work);
     const gen=state.gen||0;try{const data=await work;if((state.gen||0)===gen)state.monthCache.set(month,data);return data;}finally{if(state.monthLoads.get(month)===work)state.monthLoads.delete(month);}
@@ -46,14 +50,17 @@
     const gen=state.gen||0;await loadDirectory();const r=S.range(date,'day'),monthStart=S.range(date,'month').start;
     const revisionSnapshot=await window.ScoreReadSource.load(db,window.OpsForecast.sampleStart(r.start),r.end);
     const revisionReport=revisionSnapshot?window.ScoreReadSource.within(revisionSnapshot,r.start,r.end):null;
-    const [batchRows,reportResult,reference,powerbiData]=await Promise.all([
-      revisionReport?Promise.resolve(revisionReport.batches):paged('t998_score_import_batches','*',q=>q.eq('report_date',r.start),'report_date'),
+    const batchWork=revisionReport?Promise.resolve(revisionReport.batches):paged('t998_score_import_batches','*',q=>q.eq('report_date',r.start),'report_date');
+    const rowsWork=batchWork.then(batchRows=>{const ids=M.latestBatches(batchRows).map(b=>b.id);return revisionReport?revisionReport.rows:ids.length?paged('t998_score_import_rows','batch_id,row_number,store_code,restaurant_name,order_number,payload',q=>q.in('batch_id',ids),'batch_id'):[];});
+    const [batchRows,reportResult,reference,powerbiData,rows]=await Promise.all([
+      batchWork,
       db.from('t998_operations_daily_reports').select('*').eq('record_date',r.start).order('record_date'),
       db.rpc('t998_get_operations_reference',{p_month:monthStart}),
-      window.OpsForecast.load(db,r.start,r.end,revisionSnapshot?{scoreBatches:revisionSnapshot.batches}:{})
+      window.OpsForecast.load(db,r.start,r.end,revisionSnapshot?{scoreBatches:revisionSnapshot.batches}:{}),
+      rowsWork
     ]);
     if(reportResult.error)throw reportResult.error;if(reference.error)throw reference.error;
-    const batches=M.latestBatches(batchRows),ids=batches.map(b=>b.id),rows=revisionReport?revisionReport.rows:ids.length?await paged('t998_score_import_rows','batch_id,row_number,store_code,restaurant_name,order_number,payload',q=>q.in('batch_id',ids),'batch_id'):[];
+    const batches=M.latestBatches(batchRows);
     const data={rows,batches,powerbiData,reports:reportResult.data||[],history:reference.data?.history||[],mapping:reference.data?.mapping||[]};
     if((state.gen||0)!==gen)return data;
     state.dayCache.set(date,data);while(state.dayCache.size>7)state.dayCache.delete(state.dayCache.keys().next().value);
@@ -318,8 +325,8 @@
     const gen=state.gen||0;
     if(!state.catalog.size)await loadDirectory();
     const r=S.range(date,p),useDay=p==='day'&&(window.ScoreReadSource.enabled()||!state.monthCache.has(date.slice(0,7)));
-    const [data,records]=await Promise.all([useDay?loadDay(date).then(x=>scopeParts([x])):loadRange(r),loadRecords(r)]);
-    await loadWeatherRange(r).catch(()=>{});
+    // 天氣和成績、紀錄同時讀（原本等成績讀完才開始讀天氣）
+    const [data,records]=await Promise.all([useDay?loadDay(date).then(x=>scopeParts([x])):loadRange(r),loadRecords(r),loadWeatherRange(r).catch(()=>{})]);
     // 讀取途中有匯入（快取已清），這份是舊資料：重讀再回傳（最多重讀 3 次）
     if((state.gen||0)!==gen&&retry<3)return overview(date,p,retry+1);
     const v=M.build({...data,mapping:new Map(data.mapping.map(x=>[M.clean(x.restaurant_name),x.area_code])),catalog:state.catalog,...r});
