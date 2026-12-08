@@ -10,8 +10,11 @@
   const period=()=>window.OpsDateControl?.period||'day';
   const notify=(message,context=state.context)=>{E(context==='summary'?'opsSummaryStatus':'opsReportStatus').textContent=message;};
   const error=e=>notify(e.message||String(e));
+  // 分頁讀取：第一頁先讀；滿 1000 筆才一次並行讀後面 4 頁，避免整月成績明細一頁一頁排隊
   async function paged(table,columns,filter,order='record_date'){
-    const rows=[];for(let offset=0;;offset+=1000){let q=filter(db.from(table).select(columns));if(order)q=q.order(order);q=table==='t998_score_import_rows'?q.order('row_number'):q.order('id');const r=await q.range(offset,offset+999);if(r.error)throw r.error;rows.push(...(r.data||[]));if((r.data||[]).length<1000)return rows;}
+    const page=async offset=>{let q=filter(db.from(table).select(columns));if(order)q=q.order(order);q=table==='t998_score_import_rows'?q.order('row_number'):q.order('id');const r=await q.range(offset,offset+999);if(r.error)throw r.error;return r.data||[];};
+    const rows=await page(0);if(rows.length<1000)return rows;
+    for(let offset=1000;;offset+=4000){const parts=await Promise.all([0,1,2,3].map(i=>page(offset+i*1000)));for(const part of parts){rows.push(...part);if(part.length<1000)return rows;}}
   }
   async function loadDirectory(){
     if(state.stores.length)return state.stores;
@@ -235,7 +238,8 @@
   async function loadRecords(r){const [delay,line]=await Promise.all([paged('t998_delay_orders','*',q=>q.gte('record_date',r.start).lte('record_date',r.end)),paged('t998_line_signature_records','*',q=>q.gte('record_date',r.start).lte('record_date',r.end))]);return M.scopeData({delay,line});}
   async function refresh(force=false){
     const id=++state.request,d=selectedDate(),r=S.range(d,period()),context=state.context;notify('讀取中…',context);
-    try{const [data,records]=await Promise.all([loadRange(r,force),context==='summary'?loadRecords(r):Promise.resolve(state.records)]);if(id!==state.request)return;state.cache=data;state.records=records;notify('',context);render();loadWeatherRange(r,force).then(()=>{if(id===state.request)renderWeather();});}catch(e){if(id===state.request)notify(e.message,context);throw e;}
+    const weatherWork=loadWeatherRange(r,force);/* 天氣和成績同時讀，不再等成績讀完才開始 */
+    try{const [data,records]=await Promise.all([loadRange(r,force),context==='summary'?loadRecords(r):Promise.resolve(state.records)]);if(id!==state.request)return;state.cache=data;state.records=records;notify('',context);render();weatherWork.then(()=>{if(id===state.request)renderWeather();});}catch(e){if(id===state.request)notify(e.message,context);throw e;}
   }
   async function loadWeather(month,force=false){
     month=month.slice(0,7);if(state.weatherLoads.has(month))return state.weatherLoads.get(month);if(!force&&state.weather.has(month))return;
