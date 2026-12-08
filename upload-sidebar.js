@@ -13,6 +13,12 @@
   const isAdmin=!!E('adminApp'),labels={scores:'每日成績',staffing:'TC／工時',bi:'BI 週 SSSG',feedback:'GES／GES 意見／0800／4128'};
   let queue=[],done=[],busy=false,storage;
   const doneKey='done|'+scope;
+  // 「最近已匯入」只是本機提示：每週一 00:00（台灣時間）後第一次開頁自動清空。只動瀏覽器 IndexedDB，不碰正式庫匯入紀錄或營運資料。
+  const doneWeekKey='done-week|'+scope;
+  function taipeiMonday(now=new Date()){
+    const t=new Date(now.getTime()+8*3600e3),day=(t.getUTCDay()+6)%7;
+    t.setUTCDate(t.getUTCDate()-day);return t.toISOString().slice(0,10);
+  }
   // 獨立上傳頁：佔用主內容區（側欄、頂部列保留），不插進總覽或其他頁面。
   const frame=side.closest('.ui-frame'),main=frame.querySelector('.ui-main'),content=main.querySelector('.ui-content');
   const TYPES=[['scores','每日成績','ByDate＋ByOrder 各一份，日期範圍相同'],['staffing','TC／工時','每日 TC、實際工時，可放同一個 Excel'],['bi','BI 週 SSSG','含 SSSG%_wk 的 Power BI 週檔，可用 CSV'],['feedback','GES／GES 意見／0800／4128','GES 問卷、GES 意見、0800 客訴、4128 工單']];
@@ -79,11 +85,15 @@
     const db=await openStorage();
     return new Promise((resolve,reject)=>{const r=db.transaction('queues').objectStore('queues').get(k);r.onsuccess=()=>resolve(r.result||[]);r.onerror=()=>reject(r.error);});
   }
+  async function persistKey(value,k){
+    const db=await openStorage();
+    return new Promise((resolve,reject)=>{const tx=db.transaction('queues','readwrite');tx.objectStore('queues').put(value,k);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);});
+  }
   async function persistDone(value){
     const db=await openStorage();
     return new Promise((resolve,reject)=>{const tx=db.transaction('queues','readwrite');tx.objectStore('queues').put(value,doneKey);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);});
   }
-  // 匯入成功後：移出待辦、記到「最近已匯入」（本機保留最近 20 筆）
+  // 匯入成功後：移出待辦、記到「最近已匯入」（本機保留最近 20 筆，每週一自動清空）
   const RESULT={staffing:['staffingImportMessage',t=>/^已匯入/.test(t)],scores:['opsScoreMessage',t=>/^完成匯入/.test(t)],
     feedback:['opsFeedbackMessage',t=>/^完成匯入/.test(t)],bi:['biStatus',t=>/已正式匯入並讀回|無重複/.test(t)&&!/失敗|不一致/.test(t)]};
   let activeWatch=null;
@@ -209,6 +219,8 @@
   async function start(){
     try{
       queue=await restore();try{done=await restore(doneKey);}catch(e){done=[];}
+      try{const week=taipeiMonday(),last=await restore(doneWeekKey);
+        if(last!==week){if(done.length){done=[];await persistDone(done);}await persistKey(week,doneWeekKey);}}catch(e){}
       // Recheck files rejected by the previous mixed-format classifier after this update.
       if(queue.some(g=>g.items.some(i=>i.error?.includes('同檔含多種匯入格式')))){
         const retryFiles=queue.flatMap(g=>g.items.map(i=>i.file));queue=[];await selectFiles(retryFiles);
