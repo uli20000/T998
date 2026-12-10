@@ -125,7 +125,11 @@
     if(!monthReplyLinkEnabled())E('opsLinkMessage').textContent='隔離月回覆入口尚未啟用，沒有建立連結。';
     E('opsLinkMonthPreview').textContent=/^\d{4}-(0[1-9]|1[0-2])$/.test(linkMonth.value)?'將建立 '+monthLabel(linkMonth.value)+' 的固定月份連結':'請選擇回覆月份';
   }
-  linkMonth.onchange=()=>{E('opsLinkMessage').textContent='';clearMonthLink();};
+  // 月份用 ‹ › 切換，不用選單（2026-12-10）
+  const showLinkMonth=()=>{E('opsLinkMonthText').textContent=monthLabel(linkMonth.value);};
+  const stepLinkMonth=n=>{const [y,m]=linkMonth.value.split('-').map(Number),d=new Date(Date.UTC(y,m-1+n,1));linkMonth.value=d.toISOString().slice(0,7);showLinkMonth();E('opsLinkMessage').textContent='';clearMonthLink();};
+  E('opsLinkPrev').onclick=()=>stepLinkMonth(-1);E('opsLinkNext').onclick=()=>stepLinkMonth(1);showLinkMonth();
+  linkMonth.onchange=()=>{E('opsLinkMessage').textContent='';showLinkMonth();clearMonthLink();};
   clearMonthLink();
   E('opsLinkCreate').onclick=async()=>{
     const msg=E('opsLinkMessage'),month=linkMonth.value,button=E('opsLinkCreate');
@@ -133,7 +137,7 @@
     if(button.disabled)return;
     if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)){msg.textContent='請選擇有效的回覆月份';return;}
     if(!confirm('建立 '+monthLabel(month)+' 的固定月份連結？同月重新產生會撤銷該月前一個連結；連結沒有固定到期日，其他月份不受影響。'))return;
-    clearMonthLink();button.disabled=true;linkMonth.disabled=true;msg.textContent='正在建立 '+monthLabel(month)+' 連結…';
+    clearMonthLink();button.disabled=true;E('opsLinkPrev').disabled=E('opsLinkNext').disabled=true;msg.textContent='正在建立 '+monthLabel(month)+' 連結…';
     try{
       const r=await db.rpc(monthReplyGatewayLink()?'issue_month_reply_link':'t998_issue_month_reply_link',{p_month:month+'-01'});if(r.error)throw r.error;
       if(r.data?.month!==month||!/^[0-9a-f]{64}$/.test(r.data?.token||''))throw new Error('月份連結回應不完整，請重新確認');
@@ -141,12 +145,12 @@
       E('opsLinkUrl').value=url.href;E('opsLinkMonthLabel').textContent='固定回覆月份：'+monthLabel(month);E('opsLinkResult').hidden=false;
       msg.textContent=monthLabel(month)+' 連結已建立，沒有固定到期日；跨月仍只顯示此月份。';
     }catch(e){msg.textContent='未確認連結建立結果；重新產生會撤銷同月前一連結：'+(e.message||'請檢查管理員權限及月份連結功能是否已部署');}
-    finally{button.disabled=!monthReplyLinkEnabled();linkMonth.disabled=false;}
+    finally{button.disabled=!monthReplyLinkEnabled();E('opsLinkPrev').disabled=E('opsLinkNext').disabled=false;}
   };
   E('opsLinkCopy').onclick=async()=>{if(!E('opsLinkUrl').value||E('opsLinkResult').hidden)return;try{await navigator.clipboard.writeText(E('opsLinkUrl').value);E('opsLinkMessage').textContent='已複製'+E('opsLinkMonthLabel').textContent+'的連結';}catch{E('opsLinkUrl').select();document.execCommand('copy');E('opsLinkMessage').textContent='已複製'+E('opsLinkMonthLabel').textContent+'的連結';}};
   function openTab(name){
     state.active=name;document.querySelectorAll('.ops-tab').forEach(b=>b.classList.toggle('active',b.dataset.opsTab===name));
-    for(const [tab,id] of Object.entries({delay:'opsDelayPanel',line:'opsLinePanel',a0800:'opsAPanel',scores:'opsScoresPanel',summary:'opsSummaryPanel'}))E(id).hidden=tab!==name;
+    for(const [tab,id] of Object.entries({delay:'opsDelayPanel',line:'opsLinePanel',a0800:'opsAPanel',scores:'opsScoresPanel'}))E(id).hidden=tab!==name;
     if(name==='delay')loadDelay();else if(name==='line')loadLine();else if(name==='a0800')window.OpsAReplyAdmin?.load(periodRange(),periodLabel());else R.open(name).catch(()=>{});
   }
   document.querySelectorAll('.ops-tab').forEach(b=>b.onclick=()=>openTab(b.dataset.opsTab));

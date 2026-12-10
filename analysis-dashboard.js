@@ -34,12 +34,49 @@
     const rows=[];for(let offset=0;;offset+=1000){let q=filter(db.from(table).select(columns));if(order)q=q.order(order);if(table==='t998_score_import_rows')q=q.order('row_number');const result=await q.range(offset,offset+999);if(result.error)throw result.error;rows.push(...(result.data||[]));if(!result.data||result.data.length<1000)return rows;}
   }
   async function loadDirectory(){if(state.stores.length)return;const result=await db.from('t998_restaurants').select('store_code,restaurant_name').eq('enabled',true).order('store_code');if(result.error)throw result.error;state.stores=result.data||[];state.catalog=new Map(state.stores.map(x=>[x.store_code,x]));}
-  // 成績明細：每個匯入批次（id＋匯入時間）只下載一次，之後換週、換分頁直接重用；同時最多 6 個批次一起下載
-  const rowCache=new Map(),ROW_CACHE_MAX=400;
+  // 成績明細：每個匯入批次（id＋匯入時間）只下載一次，之後換週、換分頁直接重用。
+  // 小批次依 row_count 合併成一個請求（每包約 1,000 筆），大批次按頁並行；同時最多 8 個請求。
+  // 讀過的批次存在瀏覽器 IndexedDB（key 含網址、中心、登入者、批次 id、匯入時間；重匯後匯入時間不同自然失效），讀不到就走網路。
+  const rowCache=new Map(),rowLoads=new Map(),ROW_CACHE_MAX=400,ROW_PAGE=1000,ROW_PARALLEL=8;
+  const ROW_COLUMNS='batch_id,row_number,store_code,restaurant_name,order_number,payload';
+  const keyOf=b=>b.id+'|'+(b.imported_at||'');
+  const rowCountOf=b=>Number.isInteger(Number(b.row_count))&&Number(b.row_count)>=0?Number(b.row_count):null;
+  const RowStore={name:'t998-score-rows',version:1,store:'rows',max:240,db:null,
+    prefix(){const c=window.CENTER_CONFIG||{};return ['v1',c.supabaseUrl||'',c.center||'',state.userId||''].join('|')+'|';},
+    open(){if(this.db)return this.db;this.db=new Promise(resolve=>{try{if(!window.indexedDB||!state.userId)return resolve(null);const req=indexedDB.open(this.name,this.version);req.onupgradeneeded=()=>{const d=req.result;if(d.objectStoreNames.contains(this.store))d.deleteObjectStore(this.store);d.createObjectStore(this.store,{keyPath:'key'}).createIndex('at','at');};req.onsuccess=()=>resolve(req.result);req.onerror=()=>resolve(null);req.onblocked=()=>resolve(null);setTimeout(()=>resolve(null),3000);}catch(e){resolve(null);}});return this.db;},
+    async get(batches){const out=new Map();try{const d=await this.open();if(!d||!batches.length)return out;const prefix=this.prefix();await new Promise(resolve=>{const tx=d.transaction(this.store,'readonly'),os=tx.objectStore(this.store);for(const b of batches){const r=os.get(prefix+keyOf(b));r.onsuccess=()=>{const v=r.result,n=rowCountOf(b);if(v&&Array.isArray(v.rows)&&(n===null||v.rows.length===n))out.set(keyOf(b),v.rows);};}tx.oncomplete=resolve;tx.onerror=resolve;tx.onabort=resolve;});}catch(e){out.clear();}return out;},
+    async put(entries){try{const d=await this.open();if(!d||!entries.length)return;const prefix=this.prefix(),at=Date.now();await new Promise(resolve=>{const tx=d.transaction(this.store,'readwrite'),os=tx.objectStore(this.store);for(const [key,rows] of entries)os.put({key:prefix+key,at,rows});tx.oncomplete=resolve;tx.onerror=resolve;tx.onabort=resolve;});await this.prune(d);}catch(e){}},
+    async prune(d){try{await new Promise(resolve=>{const tx=d.transaction(this.store,'readwrite'),os=tx.objectStore(this.store),count=os.count();count.onsuccess=()=>{let extra=count.result-this.max;if(extra<=0)return;const cursor=os.index('at').openCursor();cursor.onsuccess=()=>{const c=cursor.result;if(!c||extra<=0)return;c.delete();extra--;c.continue();};};tx.oncomplete=resolve;tx.onerror=resolve;tx.onabort=resolve;});}catch(e){}}
+  };
+  async function runLimited(tasks,limit){let next=0;const worker=async()=>{while(next<tasks.length){const task=tasks[next++];await task();}};await Promise.all(Array.from({length:Math.min(limit,tasks.length)},worker));}
+  async function downloadRows(batches){
+    const byBatch=new Map(batches.map(b=>[b.id,[]])),tasks=[],small=[],large=[];
+    for(const b of batches){const n=rowCountOf(b);if(n!==null&&n<ROW_PAGE)small.push(b);else large.push(b);}
+    // 小批次：依 row_count 打包（一包最多 999 筆），一包一個 in(batch_id) 請求；萬一實際滿 1,000 筆，paged 會接著讀下一頁
+    let group=[],size=0;const groups=[];for(const b of small){const n=rowCountOf(b);if(group.length&&size+n>=ROW_PAGE){groups.push(group);group=[];size=0;}group.push(b);size+=n;}if(group.length)groups.push(group);
+    for(const g of groups)tasks.push(async()=>{const ids=g.map(b=>b.id),rows=ids.length===1?await paged('t998_score_import_rows',ROW_COLUMNS,q=>q.eq('batch_id',ids[0]),'batch_id'):await paged('t998_score_import_rows',ROW_COLUMNS,q=>q.in('batch_id',ids),'batch_id');for(const row of rows)byBatch.get(row.batch_id)?.push(row);});
+    // 大批次：依 row_count 先並行讀各頁；最後一頁滿 1,000 筆（筆數比 row_count 多）就接著往下讀
+    for(const b of large){const n=rowCountOf(b);if(n===null){tasks.push(async()=>{byBatch.set(b.id,await paged('t998_score_import_rows',ROW_COLUMNS,q=>q.eq('batch_id',b.id),'batch_id'));});continue;}
+      const pages=Math.max(1,Math.ceil(n/ROW_PAGE)),parts=new Array(pages);const read=async offset=>{const r=await db.from('t998_score_import_rows').select(ROW_COLUMNS).eq('batch_id',b.id).order('batch_id').order('row_number').range(offset,offset+ROW_PAGE-1);if(r.error)throw r.error;return r.data||[];};
+      const done=[];for(let i=0;i<pages;i++)tasks.push(async()=>{parts[i]=await read(i*ROW_PAGE);done.push(i);if(done.length===pages){let tail=parts[pages-1],offset=pages*ROW_PAGE;while(tail.length===ROW_PAGE){tail=await read(offset);parts.push(tail);offset+=ROW_PAGE;}byBatch.set(b.id,parts.flat());}});
+    }
+    await runLimited(tasks,ROW_PARALLEL);
+    return byBatch;
+  }
   async function fetchRows(batches){
-    const keyOf=b=>b.id+'|'+(b.imported_at||''),todo=batches.filter(b=>!rowCache.has(keyOf(b)));let next=0;
-    const worker=async()=>{while(next<todo.length){const b=todo[next++];const rows=await paged('t998_score_import_rows','batch_id,row_number,store_code,restaurant_name,order_number,payload',q=>q.eq('batch_id',b.id),'batch_id');rowCache.set(keyOf(b),rows);}};
-    await Promise.all(Array.from({length:Math.min(6,todo.length)},worker));
+    const missing=[...new Map(batches.filter(b=>!rowCache.has(keyOf(b))&&!rowLoads.has(keyOf(b))).map(b=>[keyOf(b),b])).values()];
+    if(missing.length){
+      const work=(async()=>{
+        const stored=await RowStore.get(missing);for(const [key,rows] of stored)rowCache.set(key,rows);
+        const todo=missing.filter(b=>!stored.has(keyOf(b)));if(!todo.length)return;
+        const byBatch=await downloadRows(todo),save=[];
+        for(const b of todo){const rows=byBatch.get(b.id)||[];rowCache.set(keyOf(b),rows);const n=rowCountOf(b);if(b.imported_at&&n!==null&&rows.length===n)save.push([keyOf(b),rows]);}
+        RowStore.put(save);
+      })();
+      for(const b of missing)rowLoads.set(keyOf(b),work);
+      try{await work;}finally{for(const b of missing)if(rowLoads.get(keyOf(b))===work)rowLoads.delete(keyOf(b));}
+    }
+    await Promise.all([...new Set(batches.map(b=>rowLoads.get(keyOf(b))).filter(Boolean))]);
     while(rowCache.size>ROW_CACHE_MAX)rowCache.delete(rowCache.keys().next().value);
     return batches.flatMap(b=>rowCache.get(keyOf(b))||[]);
   }
@@ -50,21 +87,29 @@
     const firstWeek=fullWeek(r.start).start,lastWeek=fullWeek(r.end).start;
     const revisionSnapshot=await window.ScoreReadSource.load(db,window.OpsForecast.sampleStart(r.start),r.end);
     const revisionReport=revisionSnapshot?window.ScoreReadSource.within(revisionSnapshot,r.start,r.end):null;
-    const [rawBatches,reports,monthReports,references,delays,campaigns,feedbackDaily,feedbackPeriod,weeklyNotesResult,powerbiData]=await Promise.all([
-      revisionReport?Promise.resolve(revisionReport.batches):paged('t998_score_import_batches','id,report_date,report_type,imported_at,row_count',q=>q.gte('report_date',r.start).lte('report_date',r.end),'report_date'),
-      db.from('t998_operations_daily_reports').select('*').gte('record_date',r.start).lte('record_date',r.end).order('record_date'),
+    // 同一月份的參考資料（區域對照、去年歷史）整個頁面只讀一次；重新整理時重讀
+    const referenceLoads=state.referenceLoads||(state.referenceLoads=new Map());
+    const reference=month=>{const key=String(month).slice(0,7);if(!referenceLoads.has(key))referenceLoads.set(key,Promise.resolve(db.rpc('t998_get_operations_reference',{p_month:key+'-01'})).then(x=>{if(x.error)referenceLoads.delete(key);return x;},e=>{referenceLoads.delete(key);throw e;}));return referenceLoads.get(key);};
+    // 預估模組讀同一支參考資料時也走上面的快取（其他查詢照原樣送出）
+    const forecastDb={rpc:(name,args)=>name==='t998_get_operations_reference'&&args?.p_month?reference(args.p_month):db.rpc(name,args),from:(...a)=>db.from(...a),functions:db.functions,auth:db.auth};
+    // 成績批次一回來就開始讀成績明細，不等其他查詢
+    const batchesLoad=revisionReport?Promise.resolve(revisionReport.batches):paged('t998_score_import_batches','id,report_date,report_type,imported_at,row_count',q=>q.gte('report_date',r.start).lte('report_date',r.end),'report_date');
+    const rowsLoad=revisionReport?null:batchesLoad.then(raw=>{const list=M.latestBatches(raw);return list.length?fetchRows(orderOnly?list.filter(b=>b.report_type==='ByOrder'):list):[];});rowsLoad?.catch(()=>{});
+    const [rawBatches,monthReports,references,delays,campaigns,feedbackDaily,feedbackPeriod,weeklyNotesResult,powerbiData]=await Promise.all([
+      batchesLoad,
       db.from('t998_operations_daily_reports').select('*').gte('record_date',monthRange.start).lte('record_date',r.end).order('record_date'),
-      Promise.all(months.map(m=>db.rpc('t998_get_operations_reference',{p_month:m}))),
+      Promise.all(months.map(reference)),
       paged('t998_delay_orders','record_date,store_code,restaurant_name,order_number,status,reason,responded_at,created_at',q=>q.gte('record_date',r.start).lte('record_date',r.end),'record_date'),
       db.from('t998_operations_coupon_campaigns').select('*').lte('active_from',r.end).gte('active_to',r.start).order('active_from'),
       paged('t998_feedback_import_rows','*',q=>q.in('source_type',['0800','4128','GES_COMMENT']).gte('record_date',r.start).lte('record_date',r.end),'record_date'),
       ['week','month'].includes(period)?paged('t998_feedback_import_rows','*',q=>q.eq('source_type','GES').lte('period_start',r.end).gte('period_end',r.start),'restaurant_name'):Promise.resolve([]),
       db.from('t998_weekly_metric_action_notes').select('*').gte('week_start',M.addDays(firstWeek,-7)).lte('week_start',lastWeek).order('week_start').order('metric_key'),
-      window.OpsForecast.load(db,r.start,r.end,revisionSnapshot?{scoreBatches:revisionSnapshot.batches}:{})
+      window.OpsForecast.load(forecastDb,r.start,r.end,revisionSnapshot?{scoreBatches:revisionSnapshot.batches}:{})
     ]);
     await attachAReplies(feedbackDaily||[]);
-    if(reports.error)throw reports.error;if(monthReports.error)throw monthReports.error;if(campaigns.error)throw campaigns.error;if(weeklyNotesResult.error)throw weeklyNotesResult.error;for(const x of references)if(x.error)throw x.error;
-    const batches=M.latestBatches(rawBatches),rows=revisionReport?revisionReport.rows:batches.length?await fetchRows(orderOnly?batches.filter(b=>b.report_type==='ByOrder'):batches):[],refs=references.map(x=>x.data||{});
+    // 本期每日紀錄是「月初～期末」那次查詢的子集合，直接篩出，不另外再查一次
+    if(monthReports.error)throw monthReports.error;const reports={data:(monthReports.data||[]).filter(x=>x.record_date>=r.start&&x.record_date<=r.end)};if(campaigns.error)throw campaigns.error;if(weeklyNotesResult.error)throw weeklyNotesResult.error;for(const x of references)if(x.error)throw x.error;
+    const batches=M.latestBatches(rawBatches),rows=revisionReport?revisionReport.rows:await rowsLoad,refs=references.map(x=>x.data||{});
     const mapping=[...new Map(refs.flatMap(x=>x.mapping||[]).map(x=>[M.clean(x.restaurant_name),x])).values()],history=refs.flatMap(x=>x.history||[]);
     const data=M.scopeData({rows,batches,powerbiData,reports:reports.data||[],monthReports:monthReports.data||[],history,mapping,delays:delays||[],campaigns:campaigns.data||[],feedback:[...(feedbackDaily||[]),...(feedbackPeriod||[])],weeklyNotes:weeklyNotesResult.data||[]});const stamps=state.cacheStamps||(state.cacheStamps=new Map());if((stamps.get(key)||0)<stamp){stamps.set(key,stamp);state.cache.set(key,data);}return data;
   }
@@ -413,6 +458,16 @@
       A項根源:x.a_reply?.root_cause||'',A項行動:x.a_reply?.action_plan||'',回應數:x.response_count??'',問卷OSAT:x.osat_survey??'','1SAT':x.score_1sat??'',外送平台OSAT:x.osat_delivery??'',
       餐點正確性:x.score_accuracy??'',服務:x.score_service??'',服務速度:x.score_speed??'',餐點好吃度:x.score_food??'',評級:x.source_type==='GES_COMMENT'?x.feedback_kind||'':'',意見分類:x.source_type==='GES_COMMENT'&&window.GesComments?GesComments.tagText(x.content):''});
     XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(feedbackRows.map(exportFeedback)),'0800_4128_GES資料');}
+  // 原「報表匯出」頁的劃線簽名、天氣分頁併入完整成績 Excel（2026-12-10）；讀取失敗只在分頁內寫原因，不擋其他分頁
+  async function appendLineWeatherSheets(wb,r){
+    const end=[r.end,today()].sort()[0];
+    let line;try{const rows=[];for(let o=0;;o+=1000){const x=await db.from('t998_line_signature_records').select('*').gte('record_date',r.start).lte('record_date',end).order('record_date').range(o,o+999);if(x.error)throw x.error;rows.push(...(x.data||[]));if(!x.data||x.data.length<1000)break;}
+      line=S.lineExport(state.stores,M.scopeData?M.scopeData({line:rows}).line:rows,r.start,end,today());}catch(e){line=[{日期:'讀取失敗：'+(e.message||e)}];}
+    XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(line.length?line:[{日期:'這段期間沒有劃線簽名資料'}]),'劃線簽名');
+    let weatherError='';try{await weatherForRange({start:r.start,end});}catch(e){weatherError=e.message||String(e);}
+    const weather=S.dates(r.start,end).flatMap(date=>(M.BUSINESS.weatherCities||[]).map(city=>{const x=weatherRow(date,city);return {日期:date,城市:city,測站:x?.station_name||'',測站代碼:x?.station_id||'',平均氣溫:x?.temperature??null,降雨毫米:x?.precipitation??null,微量降雨:x?.trace?'是':'否',觀測狀態:x?.status||(weatherError?'讀取失敗：'+weatherError:'unavailable'),來源:'https://codis.cwa.gov.tw/StationData',查詢時間:state.weather.get(date.slice(0,7))?.fetched_at||''};}));
+    XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(weather.length?weather:[{日期:'這段期間沒有天氣資料'}]),'天氣');
+  }
   function appendRestaurantScores(wb,data,rows,r){
     const sales=storeSalesRows(data,r,salesFor(data,r));
     const byName=new Map(sales.map(x=>[M.clean(x.name),x]));
@@ -631,7 +686,7 @@
     else {const rows=(data.feedback||[]),count=source=>rows.filter(x=>x.source_type===source).length;body='<h3>抱怨來源與缺項</h3>'+table(['來源','本期已讀取紀錄','狀態'],[['0800',count('0800'),count('0800')?'已讀取；完整度待確認':'無匯入紀錄，非確認零件'],['4128',count('4128'),count('4128')?'另列，不併入0800':'無匯入紀錄，非確認零件']])+'<p>0800／千單＝本期0800筆數÷本期有效TC×1000；來源或成績日不完整時不做表現判定。錯餐、漏給、延誤、無法配送與提早送達需依原始內容分開查核；尚未完成跨來源訂單配對與責任認定。</p>';}
     return '<section class="analysis-panel evidence">'+body+'</section><details class="analysis-panel"><summary>資料覆蓋與缺項清單</summary>'+table(['欄位','有資料／配對筆數','總筆數','限制'],checks)+'<p>分析來源：DMS BY ORDER／BY DATE、Power BI 去年TC、營運工時、等餐登記、0800／4128／GES。原始訂單與來源列由既有明細查核。</p></details>';
   }
-  function renderTrackingExport(data,r){
+  async function renderTrackingExport(data,r){
     const wb=XLSX.utils.book_new(),t=trackingStats(data,r),prov=provisionalIn(t,r);
     const scores=t.values.map(([name,value,type])=>({
       指標:name,數值:value,型態:type,開始:r.start,結束:r.end,有效成績日:t.scoreDates.length,截止:t.scoreDates.at(-1)||'',
@@ -656,6 +711,7 @@
     document.querySelectorAll('#metricContent table').forEach((table,index)=>{
       XLSX.utils.book_append_sheet(wb,XLSX.utils.table_to_sheet(table),'畫面分析'+(index+1));
     });
+    await appendLineWeatherSheets(wb,r);
     XLSX.writeFile(wb,'T998_完整成績_'+({day:'日報',week:'週報',month:'月報'}[state.period]||'')+'_'+r.start+'.xlsx');
   }
   // 單量（TC）相關指標：Power BI 為準，尚未上傳 Power BI 的日期用 DMS 暫估
@@ -815,7 +871,9 @@
     if(metric==='impact')return 'd7';
     return INSIGHT_TABS.has(metric)||Object.hasOwn(labels,metric)?metric:null;
   }
-  const hashMetric=()=>resolveMetric((location.hash.match(/^#tab=(\w+)$/)||[])[1]);
+  const hashMetric=()=>resolveMetric((location.hash.match(/^#tab=(\w+)(?:&date=\d{4}-\d{2}-\d{2})?$/)||[])[1]);
+  // 從總覽 KPI 卡點進來會帶 &date=，打開時看同一天／同一期（2026-12-10）
+  const hashDate=()=>{const d=(location.hash.match(/&date=(\d{4}-\d{2}-\d{2})$/)||[])[1];return d&&d<=today()?d:null;};
   state.impactMetric='d7';
   function acOfFor(date){const list=M.acAssignmentsForDate(date);return code=>list.find(a=>a.stores.includes(String(code)))?.name||null;}
   // 每日 × 餐廳格子：訂單來自成績 ByOrder（與 D7 頁同一套判讀），等餐筆數用等餐登記
@@ -1459,7 +1517,7 @@
       '<section class="analysis-panel"><h3>派單時間｜時段</h3>'+slotHtml+(dp.noHour?'<p class="ins-foot">'+fmt(dp.noHour)+' 張沒有落單時間，不分時段。</p>':'')+''+'<p class="ins-foot ins-explain">只算外送時段 '+escape(dh.start)+'–'+escape(dh.end)+(outside?'（時段外 '+fmt(outside)+' 單未列入）':'')+'。</p></section></div>';
     return '<p class="ins-lead">指休排的人力、實際工時、單量和 TPLH 並排，找出人排太多或太少的日子；下方看派單時間。</p>'+staffing+dispatchHtml;
   }
-  // ===== 儀表板 v2｜E2 匯出選單：PDF（列印）、Word、本頁數字 Excel、複製文字。內容取自目前畫面，缺資料一樣是「—」 =====
+  // ===== 儀表板 v2｜E2 匯出選單：PDF（列印）、複製文字、完整成績 Excel（2026-12-10 拿掉 Word、本頁數字 Excel）。內容取自目前畫面，缺資料一樣是「—」 =====
   function exportTitle(){const t=$('metricTitle')?.textContent||'分析儀表板',w=state.metric==='weekly'&&$('metricContent').querySelector('.wk-doc h2');return w?w.textContent:(M.BUSINESS.centerName?'T'+M.BUSINESS.center+' ':'')+t+'｜'+($('metricSubtitle')?.textContent||'');}
   // 目前畫面的乾淨副本：去掉按鈕與表單外框，文字框換成填寫內容
   function exportClone(){
@@ -1478,15 +1536,6 @@
     const walk=node=>{for(const el of node.children){if(el.matches('table')){out.push(I.tableText(cellRows(el)));continue;}if(el.matches('h2,h3,h4')){out.push('','【'+el.textContent.trim()+'】');continue;}if(el.matches('p,li,.ins-how,.dr-crumbs,.empty')){const t=el.textContent.replace(/\s+/g,' ').trim();if(t)out.push(t);continue;}walk(el);}};
     walk(clone);return out.join('\n').replace(/\n{3,}/g,'\n\n').trim();
   }
-  function download(name,blob){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},1000);}
-  const fileBase=()=>exportTitle().replace(/[\\\/:*?"<>|]/g,' ').replace(/\s+/g,' ').trim().slice(0,80);
-  function exportExcel(){
-    const tables=[...$('metricContent').querySelectorAll('table')];if(!tables.length)return '這一頁沒有表格可匯出，請改用「完整成績 Excel」。';
-    const names=I.sheetNames(tables.map(t=>t.closest('section')?.querySelector('h3')?.textContent||$('metricTitle').textContent)),wb=XLSX.utils.book_new();
-    tables.forEach((t,i)=>{const c=t.cloneNode(true);c.querySelectorAll('button.dr-row').forEach(b=>b.replaceWith(document.createTextNode(b.textContent)));c.querySelectorAll('button').forEach(b=>b.remove());XLSX.utils.book_append_sheet(wb,XLSX.utils.table_to_sheet(c,{raw:true}),names[i]);});
-    XLSX.writeFile(wb,fileBase()+'.xlsx');return '已下載 Excel（'+tables.length+' 張表）';
-  }
-  function exportWord(){const html=I.wordDoc(exportTitle(),exportClone().innerHTML);download(fileBase()+'.doc',new Blob(['﻿',html],{type:'application/msword'}));return '已下載 Word 檔';}
   function openExportMenu(){
     let sheet=$('exportSheet');
     if(!sheet){
@@ -1500,16 +1549,14 @@
         try{
           if(k==='close'){closeExportMenu();return;}
           if(k==='pdf'){closeExportMenu();setTimeout(()=>window.print(),50);return;}
-          if(k==='full'){closeExportMenu();state.fullExport?.();return;}
-          if(k==='excel')msg.textContent=exportExcel();
-          if(k==='word')msg.textContent=exportWord();
+          if(k==='full'){closeExportMenu();Promise.resolve(state.fullExport?.()).catch(error=>alert('匯出失敗：'+(error.message||error)));return;}
           if(k==='copy'){await navigator.clipboard.writeText(exportText());msg.textContent='已複製文字，可以貼到 LINE';}
         }catch(error){msg.textContent=(k==='copy'?'無法複製：':'匯出失敗：')+(error.message||error);}
       });
       sheet.addEventListener('keydown',e=>{if(e.key==='Escape')closeExportMenu();});
     }
     const weekly=state.metric==='weekly'&&!!$('metricContent').querySelector('.wk-doc'),what=weekly?'週報':'本頁';
-    sheet.querySelector('.ex-opts').innerHTML=[['pdf','📄 '+what+' PDF',weekly?'給主管':'列印或存成 PDF'],['word','📝 '+what+' Word','可再編輯'],['excel','📊 本頁數字 Excel','含明細表格'],['copy','📋 複製文字','貼到 LINE'],['full','📗 完整成績 Excel','含各店、等餐、回饋、週報根源與行動']].map(([k,a,b])=>'<button type="button" class="ex-opt" data-ex="'+k+'"><span>'+a+'</span><small>'+b+'</small></button>').join('');
+    sheet.querySelector('.ex-opts').innerHTML=[['pdf','📄 '+what+' PDF',weekly?'給主管':'列印或存成 PDF'],['copy','📋 複製文字','貼到 LINE'],['full','📗 完整成績 Excel','含各店、等餐、回饋、週報根源與行動']].map(([k,a,b])=>'<button type="button" class="ex-opt" data-ex="'+k+'"><span>'+a+'</span><small>'+b+'</small></button>').join('');
     sheet.querySelector('.ex-status').textContent='';sheet.classList.remove('hidden');sheet.querySelector('.ex-opt')?.focus();
   }
   function closeExportMenu(){$('exportSheet')?.classList.add('hidden');$('export')?.focus();}
@@ -1551,7 +1598,7 @@
   });
   async function loadReport(force=false){
     sharedDate.set(state.date,state.period);
-    const id=++state.request,r=range();
+    const id=++state.request,r=range();if(force)state.referenceLoads=null;
     renderChoices();
     $('report').classList.add('hidden');$('metricTabs').classList.add('hidden');$('refresh').disabled=true;
     state.fullExport=null;$('export').disabled=true;state.comparePending=false;state.weatherLoading=false;$('exportSheet')?.classList.add('hidden');
@@ -1607,8 +1654,9 @@
         $('authMessage').innerHTML='請先登入營運後台，再開啟分析儀表板。<br><a href="admin.html">前往登入</a>';
         return;
       }
+      state.userId=data.session.user?.id||null;
       const shared=sharedDate.get();
-      state.date=today();
+      state.date=hashDate()||today();
       if(shared)state.period=shared.period;
       state.metric=hashMetric()||resolveMetric(shared?.metric)||state.metric;
       if(state.metric==='weekly')state.period='week';

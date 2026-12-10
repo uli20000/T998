@@ -75,11 +75,13 @@
       const key=code||clean(name),v=dms.get(key)||{code,name,area,tc:0,fa:0};
       v.tc++;if(o.fa)v.fa++;dms.set(key,v);
     }
-    const pbi=powerBiDay(source,date,{centerOnly});
+    let pbi=powerBiDay(source,date,{centerOnly});
     if(!pbi)return {source:hasDms?'dms':null,stores:[...dms.values()],missing:[],closed:[]};
     const matched=x=>dms.get(String(x.code)||clean(x.name));
+    // 設定為停業的店（storeClosureDays）缺 Power BI 列：當天視為停業，不用 DMS 補，也不算暫估
+    const shut=pbi.missing.filter(x=>!F.closureDay(date)&&F.closedFor(date,x.code));pbi={...pbi,missing:pbi.missing.filter(x=>!shut.includes(x))};
     const filled=pbi.missing.filter(matched).map(x=>({...x,tc:matched(x).tc,fa:matched(x).fa,source:'dms'}));
-    const missing=hasDms?filled:pbi.missing,closed=hasDms?pbi.missing.filter(x=>!matched(x)):[];
+    const missing=hasDms?filled:pbi.missing,closed=[...shut,...(hasDms?pbi.missing.filter(x=>!matched(x)):[])];
     return {source:missing.length?'mixed':'powerbi',stores:[...pbi.stores,...filled],missing,closed};
   }
   const centerDelayRows=rows=>rows?.filter(r=>inCenterTotal(r.store_code,r.restaurant_name));

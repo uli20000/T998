@@ -242,3 +242,10 @@ html[data-display-mode=dark] .scope-note{background:#3A2F14;color:#E3B341}
 @media (min-width:1101px){#uiOverviewPage .uo-day .uo-card{height:288px}#uiOverviewPage .uo-grid2.uo-pend .uo-card{height:212px}#uiOverviewPage .uo-pend .uo-pend-go{margin-top:2px}}
 .uo-tie{font-weight:500;color:var(--ui-faint);margin-left:4px}
 @media (min-width:1101px){#uiOverviewPage .uo-pend .uo-card{position:relative}#uiOverviewPage .uo-pend .uo-pend-go{position:absolute;top:11px;right:14px;margin:0;font-size:12px}}
+
+/* 總覽等餐卡：只留筆數（2026-12-10） */
+#uiOverviewPage .uo-wait-sum{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:8px 0}
+#uiOverviewPage .uo-wait-sum>div{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:14px 6px;border:1px solid var(--ui-line,#e6e1da);border-radius:12px}
+#uiOverviewPage .uo-wait-sum span{font-size:14px;font-weight:700}
+#uiOverviewPage .uo-wait-sum b{font-size:34px;line-height:1.2;color:var(--ui-red,#c8102e)}
+#uiOverviewPage .uo-wait-sum em{font-style:normal;font-size:12px;color:var(--ui-faint)}

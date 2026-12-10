@@ -28,6 +28,8 @@
     {key:'tplh',label:'TPLH',fmt:v=>num(v,2),...goal('tplh',v=>num(v,1),min)}
   ];
   const shift=(d,n)=>{const x=new Date(d+'T12:00:00Z');x.setUTCDate(x.getUTCDate()+n);return x.toISOString().slice(0,10);};
+  // 總覽 KPI 卡點了直接開儀表板對應分頁，並帶上總覽選的日期（2026-12-10）
+  const KPI_TAB={tc:'sstg',sstg:'sstg',d7:'d7',d25:'d7',faShare:'fa',tplh:'fa'};
   const sharedDate={key:'t998-shared-date-v1',get(){try{const x=JSON.parse(localStorage.getItem(this.key)||'null');if(x&&/^\d{4}-\d{2}-\d{2}$/.test(x.date)&&['day','week','month'].includes(x.period)&&Date.now()-x.at<43200000)return x;}catch(e){}return null;},set(date,period){try{localStorage.setItem(this.key,JSON.stringify({date,period,at:Date.now()}));}catch(e){}}};
   let date=opsToday(),req=0,period=sharedDate.get()?.period||'day';
   // A01：總覽跟營運、分析共用日／週／月與日期
@@ -40,7 +42,7 @@
   page.innerHTML='<div class="uo-head"><h1 id="uoTitle">營運成績</h1><div class="uo-date"><span class="uo-period" role="group" aria-label="期間">'+['day','week','month'].map(p=>'<button type="button" data-p="'+p+'">'+PLABEL[p]+'</button>').join('')+'</span><button type="button" data-d="-1" aria-label="上一期">‹</button><label class="date-display"><b id="uoDate"></b><input id="uoDatePick" type="date" aria-label="選擇日期"></label><button type="button" data-d="1" aria-label="下一期">›</button><button type="button" data-d="0">今日</button></div></div>'+
     '<div id="uoKpis" class="uo-kpis"></div>'+
     '<div class="uo-pend-head"><h2 id="uoDayHead">依選定日期</h2><small></small></div>'+
-    '<div class="uo-grid3 uo-pend uo-day"><article class="uo-card"><h2>🛵 車輛待處理</h2><div id="uoPendVehicle"></div></article><article class="uo-card"><h2>⏱️ 等餐（依 AC）</h2><div id="uoWait"></div></article><article class="uo-card"><h2>✍️ 劃線簽名（依 AC）</h2><div id="uoLine"></div></article></div>'+
+    '<div class="uo-grid3 uo-pend uo-day"><article class="uo-card"><h2>🛵 車輛待處理</h2><div id="uoPendVehicle"></div></article><article class="uo-card"><h2>⏱️ 等餐</h2><div id="uoWait"></div></article><article class="uo-card"><h2>✍️ 劃線簽名（依 AC）</h2><div id="uoLine"></div></article></div>'+
     '<div class="uo-pend-head"><h2 id="uoMonthHead">整月待回饋</h2><small id="uoPendNote"></small></div>'+
     '<div class="uo-grid2 uo-pend"><article class="uo-card"><h2>⏱️ 等餐待回饋</h2><div id="uoPendDelay"></div></article><article class="uo-card"><h2>📝 A 項待回饋</h2><div id="uoPendA"></div></article></div>'+
     '<p id="uoFoot" class="uo-foot"></p><p id="uoStatus" class="uo-status" role="status"></p>';
@@ -62,14 +64,15 @@
       const scope=k.scope?'<small class="scope-note">'+k.scope+'</small>':'';
       const estimate=shown!=null&&(o.provisionalDays||[]).length&&TC_KPIS.has(k.key)?
         '<small class="scope-note" title="尚未上傳 Power BI，先用 DMS 單量，上傳後自動更新">暫估</small>':'';
-      return '<button type="button" class="uo-kpi '+cls+'" data-go="analysis"><span>'+k.label+scope+estimate+
+      return '<button type="button" class="uo-kpi '+cls+'" data-go="analysis" data-tab="'+(KPI_TAB[k.key]||'sstg')+'"><span>'+k.label+scope+estimate+
         '</span><b>'+(shown??'—')+'</b><em>'+esc(k.targetText(o.summary))+'</em></button>';
     }).join('');
   }
+  // 等餐 AC 排行與最多的餐廳只放在「等餐紀錄」頁；總覽只留筆數，點了到等餐紀錄（2026-12-10 收斂重複畫面）
   function waitHtml(o){
-    const max=Math.max(0,...o.acWait.map(x=>x.count));
-    return (o.acWait.length?o.acWait.map(x=>bar(x.name,x.count,max,x.count+' 筆'+(x.pending?'（待回覆 '+x.pending+'）':''),'red')).join(''):empty('沒有 AC 設定'))+
-      '<h3>等餐最多的餐廳'+(o.delayTiedOthers?'<small class="uo-tie">（另有 '+o.delayTiedOthers+' 家同筆數並列）</small>':'')+'</h3>'+(top3(o.delayTop,x=>x.count+' 筆',x=>(x.ac?x.ac+'｜':'')+'待回覆 '+x.pending)||empty(period==='day'?'這天沒有等餐紀錄':'這段期間沒有等餐紀錄'));
+    const total=o.acWait.reduce((n,x)=>n+x.count,0),pending=o.acWait.reduce((n,x)=>n+(x.pending||0),0);
+    return '<div class="uo-wait-sum"><div><span>登記</span><b>'+total+'</b><em>筆</em></div><div><span>待回覆</span><b>'+pending+'</b><em>筆</em></div></div>'+
+      '<button type="button" class="uo-pend-go" data-go="ops:delay">看 AC 排行與餐廳 →</button>';
   }
   function renderWait(o){E('uoWait').innerHTML=waitHtml(o);}
   function lineHtml(o){
@@ -160,7 +163,7 @@
       if(id===req)E('uoStatus').textContent='';
     }catch(e){if(id===req)E('uoStatus').textContent='讀取失敗：'+(e.message||e);}
   }
-  page.addEventListener('click',e=>{const b=e.target.closest('[data-go]');if(!b)return;if(b.dataset.go==='analysis')location.href='analysis.html';else window.UiShell?.go(b.dataset.go);});
+  page.addEventListener('click',e=>{const b=e.target.closest('[data-go]');if(!b)return;if(b.dataset.go==='analysis'){sync();location.href='analysis.html'+(b.dataset.tab?'#tab='+b.dataset.tab+'&date='+date:'');}else window.UiShell?.go(b.dataset.go);});
 
   // 只在總覽模式顯示；每次切回總覽都重新載入
   let loaded=false;
