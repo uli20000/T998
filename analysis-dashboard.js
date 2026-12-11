@@ -264,7 +264,7 @@
     factorComparisonPanel(orders,metric,'距離分析',by(x=>x.distanceKm===null?null:x.distanceKm<=2,[['2 公里內',x=>x.distanceKm!==null&&x.distanceKm<=2],['超過 2 公里',x=>x.distanceKm!==null&&x.distanceKm>2]])),
     factorComparisonPanel(orders,metric,'併單分析｜同外送員同日離店 3 分鐘內',Object.assign(by(x=>x.departureGroupSize===null?null:x.departureGroupSize>=3,[['剛好 2 單',x=>x.departureGroupSize===2],['3 單以上',x=>x.departureGroupSize>=3]]),{include:x=>x.departureGroupSize>=2,columnLabel:'出門單量'}))
   ].join('');}
-  function d7d25Page(data,rows,r){
+  function d7d25Page(data,previous,rows,r){
     const ranking=metric=>{
       const label=metric.toUpperCase();
       const ranks=rankedStores(rows,metric).map((x,i)=>[
@@ -273,7 +273,13 @@
       return '<section class="analysis-panel"><h3>餐廳 '+label+' 排名｜前三名與後五名（'+goalText(metric)+'）</h3>'+
         table(['名次','店號','餐廳','商圈',label,'等餐／TC','晚派單比例'],ranks)+'</section>';
     };
-    return '<div class="analysis-grid">'+ranking('d7')+ranking('d25')+'</div>';
+    // 各區 D7／D25（2026-12-11 美花：每日工時頁拿掉後，要在儀表板看各區的週期成績）；口徑同全中心 D7／D25，跟著所選期間
+    const current=model(data,r),prior=previous?model(previous,previousRange(r)):null,day=state.period==='day';
+    const columns=['區域','TC','D7','D25'];if(!day)columns.push('前期 D7','前期 D25');
+    const areaRows=M.areasForDate(r.start).map(([code,name])=>({name,a:current.areas.get(code),pa:prior?.areas.get(code)})).filter(x=>x.a&&x.a.tc).map(x=>{
+      const row=[x.name,fmt(x.a.tc),pct(x.a.d7),pct(x.a.d25)];if(!day)row.push(pct(x.pa?.d7??null),pct(x.pa?.d25??null));return row;
+    });
+    return '<div class="analysis-grid">'+ranking('d7')+ranking('d25')+'</div><section class="analysis-panel"><h3>各區 D7／D25</h3>'+table(columns,areaRows)+'</section>';
   }
 
   function faPage(data,previous,rows,r){
@@ -374,7 +380,7 @@
     $('metricSubtitle').textContent=periodLabel(r);
     let content;
     if(metric==='sstg')content=sstgPage(data,rows,r);
-    else if(metric==='d7')content=d7d25Page(data,rows,r);
+    else if(metric==='d7')content=d7d25Page(data,previous,rows,r);
     else if(metric==='fa')content=faPage(data,previous,rows,r);
     else if(metric==='waiting')content=waitingPage(rows,data,r);
     else content=feedbackPage(data,previous,r);

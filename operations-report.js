@@ -1,7 +1,7 @@
 (function(){
   'use strict';
   const M=window.OpsMetrics,S=window.OpsSummary,E=id=>document.getElementById(id),escape=opsEscape,labels=new Map(M.AREAS);
-  const state={context:'scores',cache:null,monthCache:new Map(),dayCache:new Map(),monthLoads:new Map(),request:0,saveQueue:Promise.resolve(),saveError:null,stores:[],catalog:new Map(),weather:new Map(),weatherLoads:new Map(),weatherError:new Map(),records:{delay:[],line:[]}};
+  const state={context:'scores',cache:null,monthCache:new Map(),dayCache:new Map(),hoursCache:new Map(),monthLoads:new Map(),request:0,saveQueue:Promise.resolve(),saveError:null,stores:[],catalog:new Map(),weather:new Map(),weatherLoads:new Map(),weatherError:new Map(),records:{delay:[],line:[]}};
   E('opsWeekTabs')?.remove();
   const fmt=(v,d=0)=>v===null||v===undefined?'—':Number(v).toLocaleString('zh-TW',{minimumFractionDigits:d,maximumFractionDigits:d});
   const pct=v=>v===null||v===undefined?'—':fmt(v*100,1)+'%';
@@ -73,7 +73,25 @@
     const parts=await Promise.all(S.months(r.start,r.end).map(d=>loadMonth(d,force))),data={};
     for(const key of ['rows','batches','reports','history','mapping'])data[key]=parts.flatMap(p=>p[key]);data.powerbiData={history:parts.flatMap(p=>p.powerbiData.history),batches:parts.flatMap(p=>p.powerbiData.batches),reports:parts.flatMap(p=>p.powerbiData.reports||[])};return M.scopeData(data);
   }
-  function model(date,p,data=state.cache){return M.build({...data,mapping:new Map(data.mapping.map(x=>[M.clean(x.restaurant_name),x.area_code])),catalog:state.catalog,...S.range(date,p)});}
+  // 每日工時頁：只讀成績批次（判斷哪天有匯入成績）與每日紀錄，不讀成績明細（2026-12-11 美花選「整天判斷」）
+  async function loadHoursMonth(date,force=false){
+    const month=date.slice(0,7);if(!force&&state.hoursCache.has(month))return state.hoursCache.get(month);
+    const gen=state.gen||0,r=S.range(date,'month');
+    const [batchRows,reportResult]=await Promise.all([
+      paged('t998_score_import_batches','id,report_date,report_type,imported_at',q=>q.gte('report_date',r.start).lte('report_date',r.end),'report_date'),
+      db.from('t998_operations_daily_reports').select('*').gte('record_date',r.start).lte('record_date',r.end).order('record_date')
+    ]);
+    if(reportResult.error)throw reportResult.error;
+    const data={batches:M.latestBatches(batchRows),reports:reportResult.data||[]};
+    if((state.gen||0)===gen)state.hoursCache.set(month,data);return data;
+  }
+  async function loadHoursRange(r,force=false){
+    // 測試用成績版本來源開著時，批次要從版本來源讀，沿用原本整月讀取
+    if(window.ScoreReadSource.enabled())return loadRange(r,force);
+    const parts=await Promise.all(S.months(r.start,r.end).map(d=>loadHoursMonth(d,force)));
+    return {batches:parts.flatMap(p=>p.batches),reports:parts.flatMap(p=>p.reports)};
+  }
+  function model(date,p,data=state.cache){return M.buildHours({batches:data.batches,reports:data.reports,...S.range(date,p)});}
   function warnings(v,isDay,date){
     const list=xs=>xs.length>8?xs.slice(0,8).map(x=>x.slice(5)).join('、')+' 等 '+xs.length+' 天':xs.map(x=>x.slice(5)).join('、');
     // 畫面只留要人處理的缺漏／衝突；計算口徑說明（排除日期、暫估、截至今日、缺去年店）不顯示，Excel 匯出仍保留
@@ -162,14 +180,14 @@
   function queueSave(args){
     notify('儲存中…','scores');state.saveQueue=state.saveQueue.catch(()=>{}).then(async()=>{
       const r=await db.rpc('t998_save_operations_report',args);if(r.error)throw r.error;state.saveError=null;const row=r.data;
-      for(const cache of [state.cache,state.monthCache.get(row.record_date.slice(0,7)),state.dayCache.get(row.record_date)]){if(!cache)continue;const i=cache.reports.findIndex(x=>x.record_date===row.record_date);if(i>=0)cache.reports[i]=row;else cache.reports.push(row);}
+      for(const cache of [state.cache,state.monthCache.get(row.record_date.slice(0,7)),state.dayCache.get(row.record_date),state.hoursCache.get(row.record_date.slice(0,7))]){if(!cache)continue;const i=cache.reports.findIndex(x=>x.record_date===row.record_date);if(i>=0)cache.reports[i]=row;else cache.reports.push(row);}
       notify('已儲存');const focused=document.activeElement,key=focused?.dataset.area,id=focused?.id,value=focused?.value;render();const next=key?E('opsAnalysisTable').querySelector('[data-area="'+key+'"]'):(['opsTransferOut','opsTransferIn'].includes(id)?E(id):null);if(next&&state.context==='scores'){next.value=value;next.focus();}
     }).catch(e=>{state.saveError=e;notify('儲存失敗：'+e.message,'scores');});return state.saveQueue;
   }
   async function loadRecords(r){const [delay,line]=await Promise.all([paged('t998_delay_orders','*',q=>q.gte('record_date',r.start).lte('record_date',r.end)),paged('t998_line_signature_records','*',q=>q.gte('record_date',r.start).lte('record_date',r.end))]);return M.scopeData({delay,line});}
   async function refresh(force=false){
     const id=++state.request,d=selectedDate(),r=S.range(d,period());notify('讀取中…');
-    try{const data=await loadRange(r,force);if(id!==state.request)return;state.cache=data;notify('');render();}catch(e){if(id===state.request)notify(e.message);throw e;}
+    try{const data=await loadHoursRange(r,force);if(id!==state.request)return;state.cache=data;notify('');render();}catch(e){if(id===state.request)notify(e.message);throw e;}
   }
   async function loadWeather(month,force=false){
     month=month.slice(0,7);if(state.weatherLoads.has(month))return state.weatherLoads.get(month);if(!force&&state.weather.has(month))return;
@@ -194,7 +212,7 @@
   for(const id of ['opsDelayStore','opsLineStore'])E(id).oninput=async()=>{if(id==='opsLineStore'){opsSetToggle('opsLineMark',false);opsSetToggle('opsSignMark',false);}try{const store=await findRestaurant(id);if(store&&id==='opsLineStore')await fillLineState(store.store_code);}catch(e){E(id+'Name').textContent=e.message;}};
   window.opsLoadDailyAnalytics=()=>{state.context='scores';invalidate();return refresh(true);};
   // 成績或 TC 匯入後清掉總覽的月／日快取，回總覽時重讀
-  function invalidate(){state.gen=(state.gen||0)+1;state.monthCache.clear();state.dayCache.clear();state.monthLoads.clear();}
+  function invalidate(){state.gen=(state.gen||0)+1;state.monthCache.clear();state.dayCache.clear();state.monthLoads.clear();state.hoursCache.clear();}
   // 總覽頁用：與匯總資料同一套計算，只回傳資料不渲染（UI 改版第 2 步）
   async function overview(date,p='day',retry=0){
     const gen=state.gen||0;

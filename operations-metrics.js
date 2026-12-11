@@ -338,9 +338,32 @@
     if(prepared.conflicts.size)v.forecastWarnings.push('Power BI重複鍵內容衝突：'+prepared.conflicts.size+'筆，待核對');
     return v;
   }
+  // 每日工時頁專用：只用成績批次（哪天有匯入成績）與每日紀錄判斷，不讀成績明細（2026-12-11 美花選「整天判斷」）。
+  // 有匯入成績、未設不計成績的日子，各區工時都要填；沒有成績的日子照填多少算多少。儀表板、總覽、TPLH 仍用 build。
+  function buildHours({batches=[],reports=[],start,end}){
+    const hourTotals=new Map(areasForDate(start).map(([a])=>[a,{hours:0,count:0}])),days=new Map();
+    let totalHours=0,transferOut=0,transferIn=0,completeHours=true,hasHours=false;
+    const missingPairs=[],missingHourDays=[],hoursWithoutScores=[],invalidHourDays=[];
+    for(const date of dates(start,end)){
+      const report=reports.find(x=>x.record_date===date)||null,types=new Set(batches.filter(b=>b.report_date===date).map(b=>b.report_type));
+      const day={date,report,types,hasScores:types.size>0,scoreExcluded:!!report?.score_excluded,hours:null,actualHours:null,missingAreas:0};days.set(date,day);
+      const active=day.hasScores&&!day.scoreExcluded;
+      if(types.size&&types.size<2&&!day.scoreExcluded)missingPairs.push(date);
+      const saved=report?.area_hours||{};let sum=0,entered=0,missing=0;
+      for(const [a] of areasForDate(date)){const n=number(saved[a]);if(n!==null){sum+=n;entered++;if(!day.scoreExcluded){const x=hourTotals.get(a);if(x){x.hours+=n;x.count++;}}}else if(day.hasScores)missing++;}
+      if(entered){day.hours=sum;if(!day.scoreExcluded){hasHours=true;totalHours+=sum;}}
+      if(entered&&!active&&!day.scoreExcluded)hoursWithoutScores.push(date);
+      const out=number(report?.transfer_out_hours)??0,inside=number(report?.transfer_in_hours)??0;if(!day.scoreExcluded){transferOut+=out;transferIn+=inside;}
+      if(active&&(!entered||missing)){completeHours=false;missingHourDays.push(date);}
+      if(entered&&!missing){day.actualHours=sum-out+inside;if(day.actualHours<0){day.actualHours=null;completeHours=false;invalidHourDays.push(date);}}
+      day.missingAreas=missing;
+    }
+    return {days,areas:new Map(),hourTotals,missingPairs,missingHourDays,hoursWithoutScores,invalidHourDays,missingBaselineDays:[],forecastWarnings:[],
+      summary:{totalHours:hasHours?totalHours:null,transferOut,transferIn,actualHours:hasHours&&completeHours?totalHours-transferOut+transferIn:null}};
+  }
   const api={BUSINESS,AREAS,AC_ASSIGNMENTS,HISTORICAL_AC_ASSIGNMENTS,SCOPE_EFFECTIVE_DATE,REMOVED_STORES,storeInScope,areasForDate,
     acAssignmentsForDate,scopeData,NON_DELIVERY_STORES,GROWTH,FORECAST_TPLH,number,ratio,clean,duration,addDays,range,dates,weeks,
-    latestBatches,areaFor,inCenterTotal,powerBiDay,orderVolume,centerDelayRows,dailySales,salesSssg,compareSales,build};
+    latestBatches,areaFor,inCenterTotal,powerBiDay,orderVolume,centerDelayRows,dailySales,salesSssg,compareSales,build,buildHours};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.OpsMetrics=api;
 })(typeof window!=='undefined'?window:globalThis);
 
