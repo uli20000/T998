@@ -129,29 +129,42 @@
     const clHtml='<h3>已領未還（今天）'+(claimed.length?' '+claimed.length+' 台':'')+'</h3>'+(claimed.length?'<ol class="uo-top">'+claimed.slice(0,3).map(c=>'<li><b>'+esc(c.plate||'—')+'</b><small>'+esc((c.who?c.who+'｜':'')+hm(c.at)+' 領車')+'</small><em>'+(c.hours<1?Math.max(1,Math.round(c.hours*60))+' 分':Math.floor(c.hours)+' 小時')+'</em></li>').join('')+'</ol>'+(claimed.length>3?'<p class="uo-note">另有 '+(claimed.length-3)+' 台</p>':''):'<p class="uo-empty">沒有已領未還的車</p>');
     return bigNum(new Set([...list,...claimed].map(x=>x.plate)).size,'台','待處理｜異常 '+list.length+'、已領未還 '+claimed.length)+abHtml+clHtml+link('vehicle','到車輛／巡檢處理');
   }
-  let pendReq=0;
-  async function loadPending(){
+  let pendReq=0,pendLoad=null;
+  // 同一個月的待處理同一時間只讀一次（回總覽、登入時可能連續觸發）
+  function loadPending(){
+    const key=date+'|'+period;if(pendLoad&&pendLoad.key===key)return pendLoad.work;
+    const work=loadPendingNow().finally(()=>{if(pendLoad?.work===work)pendLoad=null;});pendLoad={key,work};return work;
+  }
+  async function loadPendingNow(){
     const id=++pendReq,m=S.range(date,'month'),label=m.start.slice(0,4)+'年'+(+m.start.slice(5,7))+'月';
     E('uoMonthHead').textContent=label+' 待回饋';E('uoDayHead').textContent='依選定日期｜'+E('uoDate').textContent;
     const set=(el,html)=>{if(id===pendReq)E(el).innerHTML=html;},fail=(el,e)=>set(el,'<p class="uo-empty">讀取失敗：'+esc(e.message||e)+'</p>');
     for(const el of ['uoPendVehicle','uoPendDelay','uoPendA'])E(el).innerHTML='<p class="uo-empty">讀取中…</p>';
-    loadPendingVehicles().then(v=>set('uoPendVehicle',vehicleHtml(v)),e=>fail('uoPendVehicle',e));
-    window.OpsReport.readRows('t998_delay_orders','store_code,restaurant_name,record_date,status',q=>q.gte('record_date',m.start).lte('record_date',m.end).eq('status','pending'))
+    const jobs=[];
+    jobs.push(loadPendingVehicles().then(v=>set('uoPendVehicle',vehicleHtml(v)),e=>fail('uoPendVehicle',e)));
+    jobs.push(window.OpsReport.readRows('t998_delay_orders','store_code,restaurant_name,record_date,status',q=>q.gte('record_date',m.start).lte('record_date',m.end).eq('status','pending'))
       .then(rows=>{rows=window.OpsMetrics.scopeData({delay:rows}).delay.filter(x=>!window.OpsMetrics.NON_DELIVERY_STORES.has(String(x.store_code)));
         const centerRows=window.OpsMetrics.centerDelayRows(rows);
         set('uoPendDelay',pendCard(rows,m.start,{centerRows,zero:'餐廳都已回覆等餐原因',
           unit:'餐廳還沒回覆等餐原因',go:'ops:delay',goText:'到等餐紀錄',
           sub:x=>(x.ac?x.ac+'｜':'')+'最早 '+md(x.rows.map(r=>r.record_date).sort()[0])
         }));
-      },e=>fail('uoPendDelay',e));
+      },e=>fail('uoPendDelay',e)));
     if(!window.OpsAReplyAdmin?.readRange)set('uoPendA','<p class="uo-empty">此中心尚未開通 A 項回饋（需先啟用新版月份回覆連結）</p>');
-    else window.OpsAReplyAdmin.readRange(m).then(rows=>{rows=rows.filter(x=>x.reply?.status!=='completed');
-        set('uoPendA',pendCard(rows,m.start,{zero:'餐廳都已回饋 A 項',unit:'0800 A 項還沒填根源與行動',go:'ops:a0800',goText:'到 A 項回饋',sub:x=>{const c=new Map();for(const r of x.rows){const k=r.item_1||'其他';c.set(k,(c.get(k)||0)+1);}return (x.ac?x.ac+'｜':'')+[...c].map(([k,n])=>k+' '+n).join('、');}}));},e=>fail('uoPendA',e));
+    else jobs.push(window.OpsAReplyAdmin.readRange(m).then(rows=>{rows=rows.filter(x=>x.reply?.status!=='completed');
+        set('uoPendA',pendCard(rows,m.start,{zero:'餐廳都已回饋 A 項',unit:'0800 A 項還沒填根源與行動',go:'ops:a0800',goText:'到 A 項回饋',sub:x=>{const c=new Map();for(const r of x.rows){const k=r.item_1||'其他';c.set(k,(c.get(k)||0)+1);}return (x.ac?x.ac+'｜':'')+[...c].map(([k,n])=>k+' '+n).join('、');}}));},e=>fail('uoPendA',e)));
+    await Promise.all(jobs);
   }
   window.UiOverview={waitHtml,lineHtml,rankByAc};
-  async function load(){
+  // 同一日期、期間的總覽同一時間只讀一次：讀取中又被觸發（登入、showAdminMode 連續呼叫）就沿用，讀完後再回總覽仍會重讀
+  let loading=null;
+  function load(){
+    const key=date+'|'+period;if(loading&&loading.key===key)return loading.work;
+    const work=loadNow().finally(()=>{if(loading?.work===work)loading=null;});loading={key,work};return work;
+  }
+  async function loadNow(){
     const id=++req;E('uoDate').textContent=label(date);page.querySelectorAll('[data-p]').forEach(b=>b.classList.toggle('on',b.dataset.p===period));E('uoDatePick').value=date;E('uoDatePick').max=opsToday();E('uoTitle').textContent='T'+((window.CENTER_CONFIG&&window.CENTER_CONFIG.center)||(window.CenterBusinessConfig||{}).center||'')+' '+((window.CenterBusinessConfig||{}).centerName||'外送中心')+'｜營運成績';E('uoStatus').textContent='讀取中…';E('uoFoot').textContent='';
-    loadPending();
+    const pending=loadPending();
     try{
       // KPI 設定和總覽資料同時讀，兩者都到才畫
       const kpiWork=window.KpiSettings&&typeof db!=='undefined'?Promise.resolve().then(()=>window.KpiSettings.load(db)).catch(()=>{}):null;
@@ -161,6 +174,7 @@
       E('uoFoot').textContent='成績 BY ORDER '+(o.types.ByOrder?'已匯入':'未匯入')+'｜BY DATE '+(o.types.ByDate?'已匯入':'未匯入')+'｜劃線登記 '+o.lineRegistered+'／'+o.lineExpected+' 店｜產生時間 '+now;
       if(id===req)E('uoStatus').textContent='';
     }catch(e){if(id===req)E('uoStatus').textContent='讀取失敗：'+(e.message||e);}
+    await pending.catch(()=>{});
   }
   page.addEventListener('click',e=>{const b=e.target.closest('[data-go]');if(!b)return;if(b.dataset.go==='analysis'){sync();location.href='analysis.html'+(b.dataset.tab?'#tab='+b.dataset.tab+'&date='+date:'');}else window.UiShell?.go(b.dataset.go);});
 

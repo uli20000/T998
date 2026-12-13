@@ -28,8 +28,9 @@
       const revisionReport=revisionSnapshot?window.ScoreReadSource.within(revisionSnapshot,r.start,r.end):null;
       // 批次讀完就接著讀成績明細，不必等預估、參考資料一起讀完
       const batchWork=revisionReport?Promise.resolve(revisionReport.batches):paged('t998_score_import_batches','*',q=>q.gte('report_date',r.start).lte('report_date',r.end),'report_date');
-      const rowsWork=batchWork.then(batchRows=>{const ids=M.latestBatches(batchRows).map(b=>b.id);return revisionReport?revisionReport.rows:ids.length?paged('t998_score_import_rows','batch_id,row_number,store_code,restaurant_name,order_number,payload',q=>q.in('batch_id',ids),'batch_id'):[];});
-      const [batchRows,reportResult,reference,powerbiData,rows]=await Promise.all([
+      const summaryLoad=!revisionReport&&summaryOn()?loadSummary(q=>q.gte('report_date',r.start).lte('report_date',r.end)):null;summaryLoad?.catch(()=>{});
+      const rowsWork=scoreWork(batchWork,revisionReport,summaryLoad);
+      const [batchRows,reportResult,reference,powerbiData,score]=await Promise.all([
         batchWork,
         db.from('t998_operations_daily_reports').select('*').gte('record_date',r.start).lte('record_date',r.end).order('record_date'),
         db.rpc('t998_get_operations_reference',{p_month:r.start}),
@@ -38,7 +39,7 @@
       ]);
       if(reportResult.error)throw reportResult.error;if(reference.error)throw reference.error;
       const batches=M.latestBatches(batchRows);
-      return {rows,batches,powerbiData,reports:reportResult.data||[],history:reference.data?.history||[],mapping:reference.data?.mapping||[]};
+      return {...score,batches,powerbiData,reports:reportResult.data||[],history:reference.data?.history||[],mapping:reference.data?.mapping||[]};
     })();state.monthLoads.set(month,work);
     const gen=state.gen||0;try{const data=await work;if((state.gen||0)===gen)state.monthCache.set(month,data);return data;}finally{if(state.monthLoads.get(month)===work)state.monthLoads.delete(month);}
   }
@@ -50,8 +51,9 @@
     const revisionSnapshot=await window.ScoreReadSource.load(db,window.OpsForecast.sampleStart(r.start),r.end);
     const revisionReport=revisionSnapshot?window.ScoreReadSource.within(revisionSnapshot,r.start,r.end):null;
     const batchWork=revisionReport?Promise.resolve(revisionReport.batches):paged('t998_score_import_batches','*',q=>q.eq('report_date',r.start),'report_date');
-    const rowsWork=batchWork.then(batchRows=>{const ids=M.latestBatches(batchRows).map(b=>b.id);return revisionReport?revisionReport.rows:ids.length?paged('t998_score_import_rows','batch_id,row_number,store_code,restaurant_name,order_number,payload',q=>q.in('batch_id',ids),'batch_id'):[];});
-    const [batchRows,reportResult,reference,powerbiData,rows]=await Promise.all([
+    const summaryLoad=!revisionReport&&summaryOn()?loadSummary(q=>q.eq('report_date',r.start)):null;summaryLoad?.catch(()=>{});
+    const rowsWork=scoreWork(batchWork,revisionReport,summaryLoad);
+    const [batchRows,reportResult,reference,powerbiData,score]=await Promise.all([
       batchWork,
       db.from('t998_operations_daily_reports').select('*').eq('record_date',r.start).order('record_date'),
       db.rpc('t998_get_operations_reference',{p_month:monthStart}),
@@ -60,18 +62,55 @@
     ]);
     if(reportResult.error)throw reportResult.error;if(reference.error)throw reference.error;
     const batches=M.latestBatches(batchRows);
-    const data={rows,batches,powerbiData,reports:reportResult.data||[],history:reference.data?.history||[],mapping:reference.data?.mapping||[]};
+    const data={...score,batches,powerbiData,reports:reportResult.data||[],history:reference.data?.history||[],mapping:reference.data?.mapping||[]};
     if((state.gen||0)!==gen)return data;
     state.dayCache.set(date,data);while(state.dayCache.size>7)state.dayCache.delete(state.dayCache.keys().next().value);
     return data;
   }
+  // 方案 A（2026-12-13）：正式設定開 scoreDailySummary 時，總覽改讀成績每日彙總（與儀表板相同），不下載整月逐單；
+  // 彙總缺漏、過期、有重複鍵或特殊格式的批次只讀該批逐單，在前端彙總（OpsMetrics.summarizeRows，口徑相同）。
+  const summaryOn=()=>window.CENTER_CONFIG?.features?.scoreDailySummary===true&&!window.ScoreReadSource.enabled();
+  const SUMMARY_COLUMNS='batch_id,report_date,report_type,store_code,restaurant_name,ac,first_row,n,n_fa,d7_y,d7_n,d25_y,d25_n,late_y,late_n,qt_sum,qt_n,d7_sec,d7_time_n,d25_sec,d25_time_n';
+  async function pagedBy(table,columns,filter,orders){
+    const page=async offset=>{let q=filter(db.from(table).select(columns));for(const o of orders)q=q.order(o);const r=await q.range(offset,offset+999);if(r.error)throw r.error;return r.data||[];};
+    const rows=await page(0);if(rows.length<1000)return rows;
+    for(let offset=1000;;offset+=4000){const parts=await Promise.all([0,1,2,3].map(i=>page(offset+i*1000)));for(const part of parts){rows.push(...part);if(part.length<1000)return rows;}}
+  }
+  function loadSummary(filter){
+    return Promise.all([
+      pagedBy('t998_score_summary_batches','batch_id,imported_at,row_count,source_rows,dup_keys,irregular',filter,['report_date','batch_id']),
+      pagedBy('t998_score_daily_summary',SUMMARY_COLUMNS,filter,['report_date','batch_id','first_row'])
+    ]).then(([meta,rows])=>({meta,rows}));
+  }
+  async function summaryGroups(list,summaryLoad){
+    let summary=null;try{summary=await summaryLoad;}catch(e){console.warn('成績彙總讀取失敗，改讀逐單明細',e?.message||e);}
+    const meta=new Map((summary?.meta||[]).map(x=>[x.batch_id,x])),byBatch=new Map();
+    for(const x of summary?.rows||[]){const g=byBatch.get(x.batch_id)||[];g.push(M.summaryRow(x));byBatch.set(x.batch_id,g);}
+    // 對帳表相符但實收彙總列缺漏（n 合計≠批次筆數）也走逐單退路（同儀表板 21905f8）
+    const fallback=list.filter(b=>!M.summaryUsable(meta.get(b.id),b,byBatch.get(b.id)||[])),fb=new Set(fallback.map(b=>b.id)),fallbackGroups=new Map();
+    if(fallback.length){const rows=await paged('t998_score_import_rows','batch_id,row_number,store_code,restaurant_name,order_number,payload',q=>q.in('batch_id',fallback.map(b=>b.id)),'batch_id');
+      for(const g of M.summarizeRows(M.scopeData({rows,batches:fallback}).rows,fallback)){const x=fallbackGroups.get(g.batch_id)||[];x.push(g);fallbackGroups.set(g.batch_id,x);}}
+    return list.flatMap(b=>fb.has(b.id)?(fallbackGroups.get(b.id)||[]):(byBatch.get(b.id)||[]).sort((a,c)=>a.first_row-c.first_row));
+  }
+  // 成績：開彙總時回傳 {groups}，否則 {rows}（逐單）
+  function scoreWork(batchWork,revisionReport,summaryLoad){
+    return batchWork.then(batchRows=>{const list=M.latestBatches(batchRows),ids=list.map(b=>b.id);
+      if(summaryLoad)return summaryGroups(list,summaryLoad).then(groups=>({groups}));
+      return Promise.resolve(revisionReport?revisionReport.rows:ids.length?paged('t998_score_import_rows','batch_id,row_number,store_code,restaurant_name,order_number,payload',q=>q.in('batch_id',ids),'batch_id'):[]).then(rows=>({rows}));});
+  }
   function scopeParts(parts){
     const data={};
-    for(const key of ['rows','batches','reports','history','mapping'])data[key]=parts.flatMap(p=>p[key]);data.powerbiData={history:parts.flatMap(p=>p.powerbiData.history),batches:parts.flatMap(p=>p.powerbiData.batches),reports:parts.flatMap(p=>p.powerbiData.reports||[])};return M.scopeData(data);
+    joinParts(data,parts);return M.scopeData(data);
+  }
+  // 各月合併：都是逐單就合併逐單；有任一月是彙總，逐單的月份先用 OpsMetrics.summarizeRows 彙總（與 build 內部同一做法）再合併
+  function joinParts(data,parts){
+    for(const key of ['batches','reports','history','mapping'])data[key]=parts.flatMap(p=>p[key]);
+    if(parts.some(p=>p.groups))data.groups=parts.flatMap(p=>p.groups||M.summarizeRows(M.scopeData({rows:p.rows||[],batches:p.batches}).rows,p.batches));else data.rows=parts.flatMap(p=>p.rows||[]);
+    data.powerbiData={history:parts.flatMap(p=>p.powerbiData.history),batches:parts.flatMap(p=>p.powerbiData.batches),reports:parts.flatMap(p=>p.powerbiData.reports||[])};
   }
   async function loadRange(r,force=false){
     const parts=await Promise.all(S.months(r.start,r.end).map(d=>loadMonth(d,force))),data={};
-    for(const key of ['rows','batches','reports','history','mapping'])data[key]=parts.flatMap(p=>p[key]);data.powerbiData={history:parts.flatMap(p=>p.powerbiData.history),batches:parts.flatMap(p=>p.powerbiData.batches),reports:parts.flatMap(p=>p.powerbiData.reports||[])};return M.scopeData(data);
+    joinParts(data,parts);return M.scopeData(data);
   }
   // 每日工時頁：只讀成績批次（判斷哪天有匯入成績）與每日紀錄，不讀成績明細（2026-12-11 美花選「整天判斷」）
   async function loadHoursMonth(date,force=false){
@@ -219,7 +258,9 @@
     if(!state.catalog.size)await loadDirectory();
     const r=S.range(date,p),useDay=p==='day'&&(window.ScoreReadSource.enabled()||!state.monthCache.has(date.slice(0,7)));
     // 天氣和成績、紀錄同時讀（原本等成績讀完才開始讀天氣）
-    const [data,records]=await Promise.all([useDay?loadDay(date).then(x=>scopeParts([x])):loadRange(r),loadRecords(r),loadWeatherRange(r).catch(()=>{})]);
+    // 總覽畫面沒有顯示天氣：天氣照樣在背景讀（給其他頁用），不擋 KPI（2026-12-13 方案 A）
+    loadWeatherRange(r).catch(()=>{});
+    const [data,records]=await Promise.all([useDay?loadDay(date).then(x=>scopeParts([x])):loadRange(r),loadRecords(r)]);
     // 讀取途中有匯入（快取已清），這份是舊資料：重讀再回傳（最多重讀 3 次）
     if((state.gen||0)!==gen&&retry<3)return overview(date,p,retry+1);
     const v=M.build({...data,mapping:new Map(data.mapping.map(x=>[M.clean(x.restaurant_name),x.area_code])),catalog:state.catalog,...r});
@@ -235,6 +276,12 @@
       lineRegistered:records.line.filter(x=>acStoreCodes.has(String(x.store_code))).length,lineExpected:acStoreCodes.size,
       weather:M.BUSINESS.weatherCities.map(city=>{const row=weatherRow(date,city);return {city,text:weatherText(row),value:weatherValue(row)};})};
   }
-  window.OpsReport={readRows:paged,directory:loadDirectory,fillLineState,overview,invalidate,open:(context,force=true)=>{state.context=context;return refresh(force);}};
+  // 同一日期、同一期間的總覽同一時間只讀一次（登入、切頁時 showAdminMode 可能連續觸發多次）
+  const overviewLoads=new Map();
+  function overviewOnce(date,p='day'){
+    const key=(state.gen||0)+'|'+date+'|'+p;if(overviewLoads.has(key))return overviewLoads.get(key);
+    const work=overview(date,p).finally(()=>{if(overviewLoads.get(key)===work)overviewLoads.delete(key);});overviewLoads.set(key,work);return work;
+  }
+  window.OpsReport={readRows:paged,directory:loadDirectory,fillLineState,overview:overviewOnce,invalidate,open:(context,force=true)=>{state.context=context;return refresh(force);}};
 })();
 

@@ -18,6 +18,7 @@
     const byBatch=new Map((data.batches||[]).map(b=>[b.id,b]));
     const out={...data};
     if(data.rows)out.rows=data.rows.filter(row=>storeInScope(row.store_code,byBatch.get(row.batch_id)?.report_date,row.restaurant_name));
+    if(data.groups)out.groups=data.groups.filter(g=>storeInScope(g.store_code,byBatch.get(g.batch_id)?.report_date,g.restaurant_name));
     for(const key of ['delays','line','delay','feedback'])if(data[key])out[key]=data[key].filter(row=>storeInScope(row.store_code,row.record_date||row.period_start,row.restaurant_name));
     return out;
   }
@@ -55,6 +56,63 @@
   function empty(){return {tc:0,fa:0,newTc:0,newFa:0,d7Y:0,d7N:0,d25Y:0,d25N:0,qtSum:0,qtN:0,d7Seconds:0,d7TimeN:0,d25Seconds:0,d25TimeN:0,prior:0,priorN:0};}
   function add(target,source){for(const k of Object.keys(empty()))target[k]+=source[k]||0;return target;}
   function derived(x){const nonfa=x.tc-x.fa,forecast=null;return {...x,nonfa,forecast,forecastHours:forecast===null?null:forecast/FORECAST_TPLH,faShare:ratio(x.fa,x.tc),sstg:x.priorN&&x.prior>0?(x.tc-x.newTc)/x.prior-1:null,sstgExFA:x.priorN&&x.prior>0?(nonfa-(x.newTc-x.newFa))/x.prior-1:null,tcAchievement:ratio(x.tc,forecast),d7:ratio(x.d7Y,x.d7Y+x.d7N),d25:ratio(x.d25Y,x.d25Y+x.d25N),qt:ratio(x.qtSum,x.qtN),d7Avg:ratio(x.d7Seconds,x.d7TimeN),d25Avg:ratio(x.d25Seconds,x.d25TimeN)};}
+  // 方案 B（2026-12-11）：成績彙總＝每批次×店號×餐廳名稱×AC 一組，欄位同資料庫 t998_score_daily_summary。
+  // 儀表板指標都從彙總算；資料庫彙總缺漏、過期或有特殊格式時，前端用 summarizeRows 由逐單明細自行彙總（退路），口徑不變。
+  // 去重鍵同舊 buildOrders：日期|報表|訂單號（無則列號）。D7／D25 另記去前後空白版本（d7t_*，storeAnalytics 用），
+  // QT 另記不去重、含負值版本（qt_all_*，storeAnalytics 用）；資料庫遇到這些差異會標 irregular 改走退路。
+  function summaryTime(value){const s=String(value??'').trim();if(!s||s==='-'||s==='—')return null;const m=s.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);if(!m)return null;return Date.parse(m[1]+'T'+m[2]+':'+m[3]+':'+(m[4]||'00')+'+08:00');}
+  function summaryGroup(b,row,ac){return {batch_id:b.id,report_date:b.report_date,report_type:b.report_type,store_code:row.store_code??null,restaurant_name:row.restaurant_name??null,ac,first_row:row.row_number,
+    n:0,n_fa:0,d7_y:0,d7_n:0,d25_y:0,d25_n:0,d7t_y:0,d7t_n:0,d25t_y:0,d25t_n:0,ds_n:0,c_n:0,c_fa:0,c_d7_y:0,c_d7_n:0,c_d25_y:0,c_d25_n:0,late_y:0,late_n:0,qt_sum:0,qt_n:0,qt_all_sum:0,qt_all_n:0,d7_sec:0,d7_time_n:0,d25_sec:0,d25_time_n:0};}
+  function summarizeRows(rows,batches){
+    const byBatch=new Map((batches||[]).map(b=>[b.id,b])),groups=new Map(),seen=new Set(),seenStore=new Set(),seenCell=new Set();
+    const get=(b,row,ac)=>{const k=[b.id,row.store_code??'\u0000',row.restaurant_name??'\u0000',ac===null||ac===undefined?'\u0000':typeof ac+':'+String(ac)].join('\u0001');let g=groups.get(k);if(!g)groups.set(k,g=summaryGroup(b,row,ac??null));return g;};
+    for(const row of rows||[]){
+      const b=byBatch.get(row.batch_id);if(!b)continue;const p=row.payload||{},byOrder=b.report_type==='ByOrder';
+      const g=get(b,row,byOrder?p.AC:null);
+      if(!byOrder){const qt=number(p.QT);if(qt!==null){g.qt_all_sum+=qt;g.qt_all_n++;}}
+      else{
+        // 店日口徑（舊 dailyStoreAnalytics／analysisOrders）：同日「同店」才去重，跨店同訂單鍵各算一筆
+        const code=String(row.store_code||''),ks=b.report_date+'|'+(code||clean(row.restaurant_name||''))+'|'+(row.order_number||row.row_number);
+        if(!seenStore.has(ks)){seenStore.add(ks);g.ds_n++;}
+        const kc=b.report_date+'|'+code+'|'+(String(row.order_number||'').trim()||'#'+row.row_number);
+        if(!seenCell.has(kc)){seenCell.add(kc);g.c_n++;
+          if(String(p['自動/手動']||'').trim()==='第三方')g.c_fa++;
+          else for(const [field,k] of [['D7','c_d7'],['D25','c_d25']]){const v=String(p[field]||'').trim().toUpperCase();if(v==='Y')g[k+'_y']++;if(v==='N')g[k+'_n']++;}
+        }
+      }
+      const key=b.report_date+'|'+b.report_type+'|'+(row.order_number||row.row_number);if(seen.has(key))continue;seen.add(key);
+      g.n++;
+      if(byOrder){
+        const fa=String(p['自動/手動']||'').trim()==='第三方';
+        if(fa)g.n_fa++;
+        else for(const [field,k] of [['D7','d7'],['D25','d25']]){
+          const raw=String(p[field]||'').toUpperCase(),trim=String(p[field]||'').trim().toUpperCase();
+          if(raw==='Y')g[k+'_y']++;if(raw==='N')g[k+'_n']++;if(trim==='Y')g[k+'t_y']++;if(trim==='N')g[k+'t_n']++;
+        }
+        const eta=summaryTime(p['到達時間'])??summaryTime(p['預計送達時間']),assigned=summaryTime(p['指派時間']),late=eta!==null&&assigned!==null?assigned>eta-20*60000:null;
+        if(late===true)g.late_y++;else if(late===false)g.late_n++;
+      }else{
+        const qt=number(p.QT),t7=duration(p['留店時間']),t25=duration(p['外送達成時間（D30)']);
+        if(qt!==null&&qt>=0){g.qt_sum+=qt;g.qt_n++;}if(t7!==null){g.d7_sec+=t7;g.d7_time_n++;}if(t25!==null){g.d25_sec+=t25;g.d25_time_n++;}
+      }
+    }
+    return [...groups.values()];
+  }
+  // 資料庫彙總列（數字欄位轉 Number）
+  const SUMMARY_NUMBERS=['first_row','n','n_fa','d7_y','d7_n','d25_y','d25_n','late_y','late_n','qt_sum','qt_n','d7_sec','d7_time_n','d25_sec','d25_time_n'];
+  function summaryRow(x){const g={batch_id:x.batch_id,report_date:x.report_date,report_type:x.report_type,store_code:x.store_code??null,restaurant_name:x.restaurant_name??null,ac:x.ac??null};for(const k of SUMMARY_NUMBERS)g[k]=Number(x[k])||0;return g;}
+  // 彙總可用＝批次匯入時間與筆數相符、無重複鍵、無特殊格式；有給實收彙總列（groups）時，n 合計也要等於批次筆數（缺列就走逐單退路）
+  function summaryUsable(meta,batch,groups){
+    if(!(!!meta&&!!batch&&String(meta.imported_at)===String(batch.imported_at)&&Number(meta.row_count)===Number(batch.row_count)&&Number(meta.source_rows)===Number(batch.row_count)&&Number(meta.dup_keys)===0&&Number(meta.irregular)===0))return false;
+    if(groups===undefined)return true;
+    let n=0;for(const g of groups||[])n+=Number(g.n)||0;return n===Number(batch.row_count);
+  }
+  const groupCache=new WeakMap();
+  function groupsOf(data){if(data.groups)return data.groups;const rows=data.rows||[];if(!groupCache.has(rows))groupCache.set(rows,summarizeRows(rows,data.batches||[]));return groupCache.get(rows);}
+  const groupRow=g=>({store_code:g.store_code,restaurant_name:g.restaurant_name,payload:{AC:g.ac}});
+  const flagY=(g,k)=>g[k+'t_y']??g[k+'_y'],flagN=(g,k)=>g[k+'t_n']??g[k+'_n'];
+  // 店日口徑的筆數／第三方／D7／D25：逐單彙總有另記（跨店同訂單鍵各算一筆）；資料庫彙總保證無重複鍵，與 n 相同
+  const storeDayN=g=>g.ds_n??g.n,cellN=g=>g.c_n??g.n,cellFa=g=>g.c_fa??g.n_fa,cellY=(g,k)=>g['c_'+k+'_y']??flagY(g,k),cellNo=(g,k)=>g['c_'+k+'_n']??flagN(g,k);
   // 該日 Power BI 單量：日期有任一在範圍內餐廳的 Power BI 列才採用。
   // 缺列的餐廳不推定為 0，交給 buildOrders 用該店 DMS 補並標暫估（missing）。
   // 全店皆 0（可疑匯出）、同鍵衝突或缺自送數時不採用，退回 DMS。
@@ -73,7 +131,8 @@
       const code=String(o.store_code||''),name=o.restaurant_name,area=o.area_code;
       if(centerOnly&&!inCenterTotal(code,name))continue;
       const key=code||clean(name),v=dms.get(key)||{code,name,area,tc:0,fa:0};
-      v.tc++;if(o.fa)v.fa++;dms.set(key,v);
+      // 彙總列帶 n／nFa（單數）；逐單列一筆算一單
+      if(o.n!==undefined){v.tc+=o.n;v.fa+=o.nFa||0;}else{v.tc++;if(o.fa)v.fa++;}dms.set(key,v);
     }
     let pbi=powerBiDay(source,date,{centerOnly});
     if(!pbi)return {source:hasDms?'dms':null,stores:[...dms.values()],missing:[],closed:[]};
@@ -128,24 +187,22 @@
       ticketChange:change(current?.averageTicket,previous?.averageTicket),
       tcChange:change(current?.ticketTc,previous?.ticketTc),salesChange:change(current?.ticketSales,previous?.ticketSales)};
   }
-  function buildOrders({rows,batches,history,mapping,catalog,reports,start,end,powerbiData}){
-    rows=scopeData({rows,batches}).rows;
+  function buildOrders({rows,groups,batches,history,mapping,catalog,reports,start,end,powerbiData}){
+    groups=groups?scopeData({groups,batches}).groups:summarizeRows(scopeData({rows,batches}).rows,batches);
     const rangeAreas=areasForDate(start);
-    const days=new Map(dates(start,end).map(date=>[date,{date,areas:new Map(areasForDate(date).map(([a])=>[a,empty()])),types:new Set(),orders:[],raw:[],report:reports.find(x=>x.record_date===date)||null}]));
+    const days=new Map(dates(start,end).map(date=>[date,{date,areas:new Map(areasForDate(date).map(([a])=>[a,empty()])),types:new Set(),orders:[],report:reports.find(x=>x.record_date===date)||null}]));
     const byBatch=new Map(batches.map(b=>[b.id,b]));
     // An imported zero-row day is still a known source day.
     for(const batch of batches){if(days.has(batch.report_date))days.get(batch.report_date).types.add(batch.report_type);}
-    const seen=new Set();
-    for(const row of rows){const b=byBatch.get(row.batch_id);if(!b||!days.has(b.report_date))continue;const day=days.get(b.report_date);day.types.add(b.report_type);const key=b.report_date+'|'+b.report_type+'|'+(row.order_number||row.row_number);if(seen.has(key))continue;seen.add(key);const code=areaFor(row,mapping,catalog);if(!day.areas.has(code))day.areas.set(code,empty());const a=day.areas.get(code),p=row.payload||{};day.raw.push({...row,report_date:b.report_date,report_type:b.report_type,area_code:code});
+    // 彙總列依原逐單順序（批次→首列）排列，與舊版逐單迴圈的「第一次出現」順序相同
+    for(const g of groups){const b=byBatch.get(g.batch_id);if(!b||!days.has(b.report_date)||!g.n)continue;const day=days.get(b.report_date);day.types.add(b.report_type);const code=areaFor(groupRow(g),mapping,catalog);if(!day.areas.has(code))day.areas.set(code,empty());const a=day.areas.get(code);
       if(b.report_type==='ByOrder'){
-        a.tc++;const fa=String(p['自動/手動']||'').trim()==='第三方';if(fa)a.fa++;
-        else{const f7=String(p.D7||'').toUpperCase(),f25=String(p.D25||'').toUpperCase();if(f7==='Y')a.d7Y++;if(f7==='N')a.d7N++;if(f25==='Y')a.d25Y++;if(f25==='N')a.d25N++;}
+        a.tc+=g.n;a.fa+=g.n_fa;a.d7Y+=g.d7_y;a.d7N+=g.d7_n;a.d25Y+=g.d25_y;a.d25N+=g.d25_n;
         // 新店單量照算 TC，但 SSTG 只比同店：另記新店單數，計算 SSTG 時扣除。
-        if(F.isNewStore(row.store_code,b.report_date,row.restaurant_name)){a.newTc++;if(fa)a.newFa++;}
-        day.orders.push({...row,area_code:code,fa});
+        if(F.isNewStore(g.store_code,b.report_date,g.restaurant_name)){a.newTc+=g.n;a.newFa+=g.n_fa;}
+        day.orders.push({store_code:g.store_code,restaurant_name:g.restaurant_name,area_code:code,n:g.n,nFa:g.n_fa,d7Y:g.d7_y,d7N:g.d7_n,d25Y:g.d25_y,d25N:g.d25_n});
       }else{
-        const qt=number(p.QT),t7=duration(p['留店時間']),t25=duration(p['外送達成時間（D30)']);
-        if(qt!==null&&qt>=0){a.qtSum+=qt;a.qtN++;}if(t7!==null){a.d7Seconds+=t7;a.d7TimeN++;}if(t25!==null){a.d25Seconds+=t25;a.d25TimeN++;}
+        a.qtSum+=g.qt_sum;a.qtN+=g.qt_n;a.d7Seconds+=g.d7_sec;a.d7TimeN+=g.d7_time_n;a.d25Seconds+=g.d25_sec;a.d25TimeN+=g.d25_time_n;
       }
     }
     // Actual DMS orders stay unchanged; comparisons share the forecast's target-date cohort and prior-week source.
@@ -159,7 +216,7 @@
         if(F.isNewStore(x.code,day.date,x.name)){a.newTc+=x.tc;a.newFa+=x.fa;}
       };
       day.areaTcSource=volume.source;
-      day.dmsTc=hasDms&&volume.source!=='dms'?day.orders.length:null;
+      day.dmsTc=hasDms&&volume.source!=='dms'?day.orders.reduce((n,o)=>n+o.n,0):null;
       if(volume.source==='powerbi'||volume.source==='mixed'){
         for(const a of day.areas.values())a.tc=a.fa=a.newTc=a.newFa=0;
         for(const x of volume.stores){
@@ -175,11 +232,8 @@
       day.centerCounts=empty();
       for(const x of center.stores)addVolume(day.centerCounts,x);
       for(const o of day.orders){
-        if(o.fa||!inCenterTotal(o.store_code,o.restaurant_name))continue;
-        for(const [key,field] of [['d7','D7'],['d25','D25']]){
-          const flag=String(o.payload?.[field]||'').toUpperCase();
-          if(flag==='Y'||flag==='N')day.centerCounts[key+flag]++;
-        }
+        if(!inCenterTotal(o.store_code,o.restaurant_name))continue;
+        day.centerCounts.d7Y+=o.d7Y;day.centerCounts.d7N+=o.d7N;day.centerCounts.d25Y+=o.d25Y;day.centerCounts.d25N+=o.d25N;
       }
     }
     for(const day of days.values()){
@@ -292,7 +346,7 @@
       areaForecasts.push(...regional);
       day.tcComplete=!!day.tcSource&&!day.scoreExcluded;
       const unc=uncountedOrders(day.centerStoreTc,f);
-      const regionalStores=day.storeTc||day.orders.map(o=>({code:o.store_code,name:o.restaurant_name,area:o.area_code,tc:1}));
+      const regionalStores=day.storeTc||day.orders.map(o=>({code:o.store_code,name:o.restaurant_name,area:o.area_code,tc:o.n}));
       const areaUnc=useSame&&day.areaTcSource===day.tcSource?unc:uncountedOrders(regionalStores,regional);
       day.uncountedTc=unc.total;day.uncountedByArea=areaUnc.byArea;
       day.metrics=decorate(day.metrics,f,unc.total);
@@ -363,7 +417,8 @@
   }
   const api={BUSINESS,AREAS,AC_ASSIGNMENTS,HISTORICAL_AC_ASSIGNMENTS,SCOPE_EFFECTIVE_DATE,REMOVED_STORES,storeInScope,areasForDate,
     acAssignmentsForDate,scopeData,NON_DELIVERY_STORES,GROWTH,FORECAST_TPLH,number,ratio,clean,duration,addDays,range,dates,weeks,
-    latestBatches,areaFor,inCenterTotal,powerBiDay,orderVolume,centerDelayRows,dailySales,salesSssg,compareSales,build,buildHours};
+    latestBatches,areaFor,inCenterTotal,powerBiDay,orderVolume,centerDelayRows,dailySales,salesSssg,compareSales,build,buildHours,
+    summarizeRows,summaryRow,summaryUsable,groupsOf,groupRow,flagY,flagN,storeDayN,cellN,cellFa,cellY,cellNo,summaryTime};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.OpsMetrics=api;
 })(typeof window!=='undefined'?window:globalThis);
 
