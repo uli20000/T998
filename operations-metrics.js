@@ -66,22 +66,23 @@
   function summarizeRows(rows,batches){
     const byBatch=new Map((batches||[]).map(b=>[b.id,b])),groups=new Map(),seen=new Set(),seenStore=new Set(),seenCell=new Set();
     const get=(b,row,ac)=>{const k=[b.id,row.store_code??'\u0000',row.restaurant_name??'\u0000',ac===null||ac===undefined?'\u0000':typeof ac+':'+String(ac)].join('\u0001');let g=groups.get(k);if(!g)groups.set(k,g=summaryGroup(b,row,ac??null));return g;};
+    let seq=0;
     for(const row of rows||[]){
-      const b=byBatch.get(row.batch_id);if(!b)continue;const p=row.payload||{},byOrder=b.report_type==='ByOrder';
+      const b=byBatch.get(row.batch_id);if(!b)continue;const p=row.payload||{},byOrder=b.report_type==='ByOrder';seq++;
       const g=get(b,row,byOrder?p.AC:null);
       if(!byOrder){const qt=number(p.QT);if(qt!==null){g.qt_all_sum+=qt;g.qt_all_n++;}}
       else{
         // 店日口徑（舊 dailyStoreAnalytics／analysisOrders）：同日「同店」才去重，跨店同訂單鍵各算一筆
         const code=String(row.store_code||''),ks=b.report_date+'|'+(code||clean(row.restaurant_name||''))+'|'+(row.order_number||row.row_number);
-        if(!seenStore.has(ks)){seenStore.add(ks);g.ds_n++;}
+        if(!seenStore.has(ks)){seenStore.add(ks);g.ds_n++;g.o_ds??=seq;}
         const kc=b.report_date+'|'+code+'|'+(String(row.order_number||'').trim()||'#'+row.row_number);
-        if(!seenCell.has(kc)){seenCell.add(kc);g.c_n++;
+        if(!seenCell.has(kc)){seenCell.add(kc);g.c_n++;g.o_c??=seq;
           if(String(p['自動/手動']||'').trim()==='第三方')g.c_fa++;
           else for(const [field,k] of [['D7','c_d7'],['D25','c_d25']]){const v=String(p[field]||'').trim().toUpperCase();if(v==='Y')g[k+'_y']++;if(v==='N')g[k+'_n']++;}
         }
       }
       const key=b.report_date+'|'+b.report_type+'|'+(row.order_number||row.row_number);if(seen.has(key))continue;seen.add(key);
-      g.n++;
+      g.n++;g.o_n??=seq;
       if(byOrder){
         const fa=String(p['自動/手動']||'').trim()==='第三方';
         if(fa)g.n_fa++;
@@ -109,6 +110,18 @@
   }
   const groupCache=new WeakMap();
   function groupsOf(data){if(data.groups)return data.groups;const rows=data.rows||[];if(!groupCache.has(rows))groupCache.set(rows,summarizeRows(rows,data.batches||[]));return groupCache.get(rows);}
+  // 舊版逐單迴圈遇到同店多組（跨 AC、餐廳名稱寫法不同）時，店名與區域取「第一筆有效單」。
+  // 逐單彙總另記各去重口徑第一筆有效單的順序（o_n／o_ds／o_c），依此排序後再累加，結果與舊版相同；資料庫彙總無重複鍵，維持 first_row 順序。
+  const orderCache=new WeakMap();
+  function groupsBy(data,field){
+    const gs=groupsOf(data);if(!gs.some(g=>g[field]!==undefined))return gs;
+    let per=orderCache.get(gs);if(!per)orderCache.set(gs,per={});if(per[field])return per[field];
+    // 只在同一批次內重排（各批次的位置不動）：逐單彙總可能分次產生（各月、退路批次），順序編號只在同批內可比
+    const at=g=>g[field]??Infinity,out=gs.slice(),slots=new Map();
+    gs.forEach((g,i)=>{if(g.ds_n===undefined)return;const l=slots.get(g.batch_id)||[];l.push(i);slots.set(g.batch_id,l);});
+    for(const idx of slots.values()){const sorted=idx.map((i,k)=>[gs[i],k]).sort((a,b)=>at(a[0])-at(b[0])||a[1]-b[1]).map(x=>x[0]);idx.forEach((i,k)=>{out[i]=sorted[k];});}
+    return per[field]=out;
+  }
   const groupRow=g=>({store_code:g.store_code,restaurant_name:g.restaurant_name,payload:{AC:g.ac}});
   const flagY=(g,k)=>g[k+'t_y']??g[k+'_y'],flagN=(g,k)=>g[k+'t_n']??g[k+'_n'];
   // 店日口徑的筆數／第三方／D7／D25：逐單彙總有另記（跨店同訂單鍵各算一筆）；資料庫彙總保證無重複鍵，與 n 相同
@@ -418,7 +431,7 @@
   const api={BUSINESS,AREAS,AC_ASSIGNMENTS,HISTORICAL_AC_ASSIGNMENTS,SCOPE_EFFECTIVE_DATE,REMOVED_STORES,storeInScope,areasForDate,
     acAssignmentsForDate,scopeData,NON_DELIVERY_STORES,GROWTH,FORECAST_TPLH,number,ratio,clean,duration,addDays,range,dates,weeks,
     latestBatches,areaFor,inCenterTotal,powerBiDay,orderVolume,centerDelayRows,dailySales,salesSssg,compareSales,build,buildHours,
-    summarizeRows,summaryRow,summaryUsable,groupsOf,groupRow,flagY,flagN,storeDayN,cellN,cellFa,cellY,cellNo,summaryTime};
+    summarizeRows,summaryRow,summaryUsable,groupsOf,groupsBy,groupRow,flagY,flagN,storeDayN,cellN,cellFa,cellY,cellNo,summaryTime};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.OpsMetrics=api;
 })(typeof window!=='undefined'?window:globalThis);
 
