@@ -157,12 +157,13 @@
   }
   window.UiOverview={waitHtml,lineHtml,rankByAc};
   // 同一日期、期間的總覽同一時間只讀一次：讀取中又被觸發（登入、showAdminMode 連續呼叫）就沿用，讀完後再回總覽仍會重讀
+  // 只在成績（KPI）還沒畫出來時沿用；KPI 已畫、待處理清單還在讀時再回總覽要重讀，否則匯入後會停在舊數字
   let loading=null;
   function load(){
-    const key=date+'|'+period;if(loading&&loading.key===key)return loading.work;
-    const work=loadNow().finally(()=>{if(loading?.work===work)loading=null;});loading={key,work};return work;
+    const key=date+'|'+period;if(loading&&loading.key===key&&!loading.shown)return loading.work;
+    const entry={key,shown:false};entry.work=loadNow(entry).finally(()=>{if(loading===entry)loading=null;});loading=entry;return entry.work;
   }
-  async function loadNow(){
+  async function loadNow(entry){
     const id=++req;E('uoDate').textContent=label(date);page.querySelectorAll('[data-p]').forEach(b=>b.classList.toggle('on',b.dataset.p===period));E('uoDatePick').value=date;E('uoDatePick').max=opsToday();E('uoTitle').textContent='T'+((window.CENTER_CONFIG&&window.CENTER_CONFIG.center)||(window.CenterBusinessConfig||{}).center||'')+' '+((window.CenterBusinessConfig||{}).centerName||'外送中心')+'｜營運成績';E('uoStatus').textContent='讀取中…';E('uoFoot').textContent='';
     const pending=loadPending();
     try{
@@ -174,6 +175,7 @@
       E('uoFoot').textContent='成績 BY ORDER '+(o.types.ByOrder?'已匯入':'未匯入')+'｜BY DATE '+(o.types.ByDate?'已匯入':'未匯入')+'｜劃線登記 '+o.lineRegistered+'／'+o.lineExpected+' 店｜產生時間 '+now;
       if(id===req)E('uoStatus').textContent='';
     }catch(e){if(id===req)E('uoStatus').textContent='讀取失敗：'+(e.message||e);}
+    entry.shown=true;
     await pending.catch(()=>{});
   }
   page.addEventListener('click',e=>{const b=e.target.closest('[data-go]');if(!b)return;if(b.dataset.go==='analysis'){sync();location.href='analysis.html'+(b.dataset.tab?'#tab='+b.dataset.tab+'&date='+date:'');}else window.UiShell?.go(b.dataset.go);});
